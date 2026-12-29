@@ -1,0 +1,47 @@
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "form_id": "PERF-2026-12-001",
+    "month": "2026-12",
+    "title": "2026年12月研发工程师月度绩效考核表",
+    "status": "in_progress",
+    "employee_name": "张三",
+    "department": "平台研发部",
+    "items": [
+      {
+        "item_id": "GOAL-12-01",
+        "category": "核心业务交付",
+        "title": "完成设备数据采集与告警链路二期开发上线",
+        "description": "完成高并发采集接入、规则引擎告警分级及前端看板接口联调，保障生产稳定运行。",
+        "weight": 40,
+        "target_metric": "12月25日前完成灰度及全量上线，无 P0/P1 故障，核心接口 P95 < 200ms",
+        "actual_result": "",
+        "self_score": null,
+        "self_comment": ""
+      },
+      {
+        "item_id": "GOAL-12-02",
+        "category": "技术架构与性能优化",
+        "title": "历史工单查询慢 SQL 治理与缓存重构",
+        "description": "梳理 TOP 10 慢查询，优化索引与分页逻辑，引入多级缓存减少数据库峰值压力。",
+        "weight": 30,
+        "target_metric": "慢查询数量下降 70%，工单列表查询 P95 耗时从 850ms 降至 250ms 以内",
+        "actual_result": "",
+        "self_score": null,
+        "self_comment": ""
+      },
+      {
+        "item_id": "GOAL-12-03",
+        "category": "工程质量与团队协作",
+        "title": "提升核心模块单元测试覆盖率并完善开发规范",
+        "description": "为核心服务补充自动化单元测试与 CI 门禁，参与团队 Code Review 与技术分享。",
+        "weight": 30,
+        "target_metric": "核心模块单测覆盖率达到 75% 以上，完成至少 1 次团队内部分享",
+        "actual_result": "",
+        "self_score": null,
+        "self_comment": ""
+      }
+    ]
+  }
+}

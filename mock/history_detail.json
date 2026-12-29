@@ -1,0 +1,47 @@
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "form_id": "PERF-2026-11-001",
+    "month": "2026-11",
+    "title": "2026年11月研发工程师月度绩效考核表",
+    "status": "completed",
+    "employee_name": "张三",
+    "department": "平台研发部",
+    "items": [
+      {
+        "item_id": "GOAL-11-01",
+        "category": "核心业务交付",
+        "title": "完成设备数据采集链路一期上线",
+        "description": "完成 MQTT 接入网关改造、设备心跳监控与基础数据入库。",
+        "weight": 45,
+        "target_metric": "11月20日前全量上线，支持 5000+ 设备稳定在线上报",
+        "actual_result": "11月18日提前 2 天全量上线，压测支持 8000+ 设备并发在线，线上运行零 P0/P1 故障。",
+        "self_score": 95,
+        "self_comment": "提前交付并超额满足并发指标，文档与监控配套完整。"
+      },
+      {
+        "item_id": "GOAL-11-02",
+        "category": "技术架构与性能优化",
+        "title": "统一服务日志与链路追踪接入",
+        "description": "为 4 个核心微服务接入 OpenTelemetry 链路追踪和结构化 JSON 日志。",
+        "weight": 30,
+        "target_metric": "100% 核心接口具备 TraceId 透传，问题定位平均耗时下降 50%",
+        "actual_result": "已完成全部 4 个核心服务接入并上线 Kibana 检索看板，线上问题排查耗时平均缩短约 60%。",
+        "self_score": 92,
+        "self_comment": "按计划达成，同步输出了接入模板供其他业务线复用。"
+      },
+      {
+        "item_id": "GOAL-11-03",
+        "category": "工程质量与团队协作",
+        "title": "线上缺陷治理与值班响应",
+        "description": "清理历史遗留中低优先级 Bug，保障双十一期间系统稳定。",
+        "weight": 25,
+        "target_metric": "历史缺陷清零率 >= 90%，值班告警 15 分钟内响应",
+        "actual_result": "累计修复 18 个历史缺陷（清零率 94%），大促期间值班零漏响，平均响应时间 6 分钟。",
+        "self_score": 90,
+        "self_comment": "缺陷清理符合预期，部分长尾告警规则将在下月继续收敛。"
+      }
+    ]
+  }
+}

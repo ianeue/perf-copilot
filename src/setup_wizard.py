@@ -1,0 +1,556 @@
+"""交互式首次配置向导与登录管理模块。
+
+首次双击启动工具且尚未配置时自动引导完成：
+1. 添加代码仓库（本地单仓 / 多子仓父目录 / 远程 HTTPS 或 SSH 仓库）
+2. 自动探测并勾选「我自己的 Git 作者身份」（多人协作只统计本人提交）
+3. 配置小程序模式与登录凭证（Mock 体验或 Real 真实接口登录）
+4. 自动持久化到 config.yaml（非敏感）与 .env（敏感凭证），后续启动无需再配置。
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from pydantic import ValidationError
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+from rich.prompt import Confirm, Prompt
+from rich.table import Table
+
+from src.api_client import UnsafeEndpointError, assert_safe_draft_endpoint
+from src.config import (
+    AppConfig,
+    EndpointConfig,
+    RepoConfig,
+    mask_secret,
+    reload_secrets,
+    save_config,
+    update_env_file,
+    validate_month_str,
+)
+from src.git_collector import GitCollector, _discover_child_git_repos, _is_git_repo
+
+
+def _clean_dragged_path(raw: str) -> str:
+    """清理用户从 Windows 资源管理器拖入终端时自动带上的引号与空格。"""
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def _detect_global_git_identity() -> list[tuple[str, str]]:
+    """读取本机全局 git config user.name / user.email 作为候选作者参考。"""
+    name = ""
+    email = ""
+    for key in ("user.name", "user.email"):
+        try:
+            res = subprocess.run(
+                ["git", "config", "--global", "--get", key],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            if res.returncode == 0:
+                if key == "user.name":
+                    name = res.stdout.strip()
+                else:
+                    email = res.stdout.strip()
+        except OSError:
+            pass
+    if name or email:
+        return [(name, email)]
+    return []
+
+
+def print_config_overview(console: Console, config: AppConfig) -> None:
+    """以脱敏方式打印当前所有配置与登录状态摘要。"""
+    git_user, git_pass = config.get_git_credentials("GIT_HTTP_")
+    lines = [
+        f"[bold]初始化状态[/bold]：{'[green]已完成[/green]' if config.configured else '[yellow]尚未初始化[/yellow]'}",
+        f"[bold]小程序模式[/bold]：{'[green]REAL（真实接口）[/green]' if config.mode == 'real' else '[yellow]MOCK（本地样本）[/yellow]'}",
+        f"[bold]小程序地址[/bold]：{config.effective_api_base_url}",
+        f"[bold]小程序登录态[/bold]：Token={mask_secret(config.secrets.token)} | Cookie={mask_secret(config.secrets.cookie)}",
+        f"[bold]Git HTTPS 登录[/bold]：账号={git_user or '未配置（默认用本机凭据管理器）'} | 密码={mask_secret(git_pass)}",
+        f"[bold]Git 作者过滤[/bold]：{', '.join(config.git.authors) if config.git.authors else '未指定（自动读取仓库 git config）'}",
+        f"[bold]已配置仓库数[/bold]：{len(config.git.repos)} 个",
+    ]
+    console.print(Panel("\n".join(lines), title="当前配置与登录状态（敏感信息已脱敏）", border_style="cyan"))
+
+    if config.git.repos:
+        table = Table(box=box.ROUNDED, show_lines=False)
+        table.add_column("#", justify="right", style="dim")
+        table.add_column("名称", style="bold")
+        table.add_column("类型", style="cyan")
+        table.add_column("路径 / URL")
+        table.add_column("选项", style="dim")
+        for idx, r in enumerate(config.git.repos, start=1):
+            loc = r.url if r.type == "remote" else r.path
+            opts = []
+            if r.scan_all_branches:
+                opts.append("全分支")
+            if r.type == "local":
+                opts.append(f"子仓:{r.discover_subrepos}")
+                if r.auto_fetch:
+                    opts.append("自动fetch")
+            else:
+                if not r.ssl_verify:
+                    opts.append("跳过SSL校验")
+            table.add_row(
+                str(idx),
+                r.display_name(),
+                "远程" if r.type == "remote" else "本地",
+                loc,
+                ", ".join(opts),
+            )
+        console.print(table)
+
+
+# ============================================================
+# 分步交互配置函数
+# ============================================================
+
+
+def configure_git_http_credentials(
+    console: Console,
+    config: AppConfig,
+    *,
+    env_prefix: str = "GIT_HTTP_",
+) -> bool:
+    """交互式配置或更新 Git HTTPS 账号密码（仅写入 .env）。"""
+    cur_user, cur_pass = config.get_git_credentials(env_prefix)
+    console.print(
+        Panel(
+            "说明：HTTPS 远程仓库的账号密码（或 Personal Access Token）只会保存到本地 [bold].env[/bold]（已忽略不入库）。\n"
+            "如果你的 Windows 凭据管理器已经记住密码，可直接留空跳过。",
+            title=f"Git HTTPS 登录配置（前缀 {env_prefix}）",
+            border_style="blue",
+        )
+    )
+    if cur_user or cur_pass:
+        console.print(
+            f"[dim]当前已配置：账号={cur_user or '(空)'}，密码={mask_secret(cur_pass)}[/dim]"
+        )
+
+    username = Prompt.ask("Git 账号（直接回车保留当前/跳过）", default=cur_user).strip()
+    password = Prompt.ask(
+        "Git 密码或 Token（输入不回显；直接回车保留当前/跳过）",
+        password=True,
+        default="",
+    ).strip()
+
+    updates: dict[str, str] = {}
+    if username != cur_user:
+        updates[f"{env_prefix}USERNAME"] = username
+    if password:
+        updates[f"{env_prefix}PASSWORD"] = password
+
+    if updates:
+        update_env_file(config.env_file_path, updates)
+        console.print(f"[green]✓[/green] Git 登录凭证已安全保存至 {config.env_file_path.name}")
+        return True
+
+    console.print("[dim]• 未变更 Git 登录凭证[/dim]")
+    return False
+
+
+def _prompt_add_local_repo(console: Console, config: AppConfig) -> RepoConfig | None:
+    console.print(
+        "[dim]提示：可直接把文件夹从资源管理器拖入此窗口，单仓库或多子仓库父目录都能自动识别。[/dim]"
+    )
+    while True:
+        raw_path = Prompt.ask("请输入本地项目目录路径（输入 q 取消）").strip()
+        if raw_path.lower() == "q" or not raw_path:
+            return None
+        cleaned = _clean_dragged_path(raw_path)
+        resolved = config.resolve_path(cleaned)
+        if not resolved.exists() or not resolved.is_dir():
+            console.print(f"[red]目录不存在：{resolved}，请重新输入。[/red]")
+            continue
+
+        is_single = _is_git_repo(resolved)
+        subrepos = _discover_child_git_repos(resolved, max_depth=2, include_root=False)
+        discover_mode: str = "auto"
+
+        if is_single and not subrepos:
+            console.print(f"[green]✓[/green] 识别为单个 Git 仓库：{resolved}")
+            discover_mode = "auto"
+        elif not is_single and subrepos:
+            preview_names = ", ".join(p.name for p in subrepos[:6])
+            more = f" 等共 {len(subrepos)} 个" if len(subrepos) > 6 else f"（共 {len(subrepos)} 个）"
+            console.print(f"[green]✓[/green] 识别为多子仓库父目录，已发现：{preview_names}{more}")
+            discover_mode = "auto"
+        elif is_single and subrepos:
+            console.print(
+                f"[green]✓[/green] 该目录本身是 Git 仓库，且下级还有 {len(subrepos)} 个子 Git 仓库。"
+            )
+            include_children = Confirm.ask("是否同时扫描下级子仓库？", default=True)
+            discover_mode = "always" if include_children else "never"
+        else:
+            console.print(
+                "[yellow]⚠ 未在该目录及其 2 层子目录内检测到 .git 仓库。[/yellow]"
+            )
+            if not Confirm.ask("仍要添加此目录吗？", default=False):
+                continue
+
+        default_name = resolved.name
+        name = Prompt.ask("仓库显示名称", default=default_name).strip() or default_name
+        scan_all = Confirm.ask("扫描全部分支并去重？（推荐，防切分支漏统计）", default=True)
+        auto_fetch = Confirm.ask("每次扫描前自动执行只读 git fetch？（不改动工作区代码）", default=False)
+        return RepoConfig(
+            type="local",
+            name=name,
+            path=cleaned,
+            scan_all_branches=scan_all,
+            auto_fetch=auto_fetch,
+            discover_subrepos=discover_mode,
+            max_depth=2,
+            include_merges=False,
+        )
+
+
+def _prompt_add_remote_repo(console: Console, config: AppConfig) -> RepoConfig | None:
+    console.print("[dim]提示：支持 HTTPS（如 https://git.company.com/team/repo.git）或 SSH 地址；请勿在 URL 中写密码。[/dim]")
+    while True:
+        raw_url = Prompt.ask("请输入远程 Git 仓库 URL（输入 q 取消）").strip()
+        if raw_url.lower() == "q" or not raw_url:
+            return None
+
+        default_name = raw_url.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+        if default_name.endswith(".git"):
+            default_name = default_name[:-4]
+        name = Prompt.ask("仓库显示名称", default=default_name or "remote-repo").strip()
+        ssl_verify = True
+        if raw_url.lower().startswith("https://"):
+            ssl_verify = Confirm.ask("是否校验 HTTPS 证书？（公司内网自签名证书请选 n）", default=True)
+
+        try:
+            repo = RepoConfig(
+                type="remote",
+                name=name or default_name,
+                url=raw_url,
+                scan_all_branches=True,
+                ssl_verify=ssl_verify,
+                include_merges=False,
+            )
+        except ValidationError as exc:
+            console.print(f"[red]配置校验失败：{exc}[/red]")
+            continue
+
+        # 如果是 HTTPS 远程仓库且还没配过 Git 账号密码，顺手引导登录一次
+        if raw_url.lower().startswith(("http://", "https://")):
+            cur_u, cur_p = config.get_git_credentials(repo.auth_env_prefix)
+            if not cur_u and not cur_p:
+                if Confirm.ask("现在配置该 HTTPS 仓库的登录账号密码吗？（若系统已记住密码可选 n）", default=True):
+                    configure_git_http_credentials(console, config, env_prefix=repo.auth_env_prefix)
+
+        return repo
+
+
+def configure_repos_interactive(
+    console: Console,
+    config: AppConfig,
+    *,
+    is_initial: bool = False,
+) -> None:
+    """交互式添加/删除代码仓库（本地与远程混合支持）。"""
+    if is_initial:
+        # 首次初始化时清空默认占位项 path: "."，避免干扰用户真实项目
+        if len(config.git.repos) == 1 and config.git.repos[0].type == "local" and config.git.repos[0].path == ".":
+            config.git.repos = []
+
+    while True:
+        console.print()
+        console.print(f"[bold cyan]当前已配置仓库（{len(config.git.repos)} 个）[/bold cyan]")
+        if config.git.repos:
+            for idx, r in enumerate(config.git.repos, start=1):
+                tag = "[远程]" if r.type == "remote" else "[本地]"
+                loc = r.url if r.type == "remote" else r.path
+                console.print(f"  {idx}. {tag} [bold]{r.display_name()}[/bold] -> {loc}")
+        else:
+            console.print("  [dim]（暂未添加任何仓库）[/dim]")
+
+        console.print()
+        console.print("  [1] 添加本地项目目录（支持单仓库 或 多子仓库父目录）")
+        console.print("  [2] 添加远程 Git 仓库（HTTPS 账号密码 / SSH）")
+        if config.git.repos:
+            console.print("  [3] 删除已添加的仓库")
+        console.print("  [0] 完成仓库配置，进入下一步")
+
+        valid_choices = ["1", "2", "3", "0"] if config.git.repos else ["1", "2", "0"]
+        default_choice = "1" if not config.git.repos else "0"
+        action = Prompt.ask("请选择", choices=valid_choices, default=default_choice)
+
+        if action == "0":
+            if not config.git.repos:
+                if not Confirm.ask("尚未添加任何仓库（将仅依靠 notes.md 生成绩效），确定继续吗？", default=False):
+                    continue
+            break
+        if action == "1":
+            repo = _prompt_add_local_repo(console, config)
+            if repo is not None:
+                config.git.repos.append(repo)
+                console.print(f"[green]✓[/green] 已添加本地仓库：{repo.display_name()}")
+        elif action == "2":
+            repo = _prompt_add_remote_repo(console, config)
+            if repo is not None:
+                config.git.repos.append(repo)
+                console.print(f"[green]✓[/green] 已添加远程仓库：{repo.display_name()}")
+        elif action == "3" and config.git.repos:
+            raw_idx = Prompt.ask(f"请输入要删除的仓库编号（1-{len(config.git.repos)}，q 取消）").strip()
+            if raw_idx.isdigit():
+                idx = int(raw_idx)
+                if 1 <= idx <= len(config.git.repos):
+                    removed = config.git.repos.pop(idx - 1)
+                    console.print(f"[yellow]已移除仓库：{removed.display_name()}[/yellow]")
+
+
+def configure_authors_interactive(console: Console, config: AppConfig) -> None:
+    """自动探测仓库作者，让用户直接按编号勾选自己的身份（无需手敲）。"""
+    console.print()
+    console.print("[bold cyan]步骤：确认「我自己的 Git 作者身份」（多人协作时只统计你的提交）[/bold cyan]")
+
+    candidates: dict[tuple[str, str], int] = {}
+    if config.git.repos:
+        with console.status("[cyan]正在从已添加仓库自动探测近 90 天提交作者...[/cyan]"):
+            reports = GitCollector(config).list_authors(days=90)
+        for rep in reports:
+            for st in rep.authors:
+                key = (st.author_name, st.author_email)
+                candidates[key] = candidates.get(key, 0) + st.commit_count
+
+    for g_name, g_email in _detect_global_git_identity():
+        key = (g_name, g_email)
+        if key not in candidates and (g_name or g_email):
+            candidates[key] = 0
+
+    sorted_cands = sorted(candidates.items(), key=lambda kv: kv[1], reverse=True)
+    selected_tokens: list[str] = []
+
+    if sorted_cands:
+        table = Table(title="探测到的 Git 作者列表（按提交数排序）", box=box.ROUNDED)
+        table.add_column("编号", justify="right", style="cyan")
+        table.add_column("作者姓名", style="bold")
+        table.add_column("邮箱")
+        table.add_column("近90天提交数", justify="right", style="green")
+
+        for idx, ((name, email), cnt) in enumerate(sorted_cands[:20], start=1):
+            cnt_str = str(cnt) if cnt > 0 else "本机全局配置"
+            table.add_row(str(idx), name or "-", email or "-", cnt_str)
+        console.print(table)
+
+        console.print(
+            "[dim]输入你的编号（多选请用英文逗号分隔，如 1,2）；输入 m 手动填写；直接回车保持自动探测。[/dim]"
+        )
+        raw_pick = Prompt.ask("请选择属于你自己的作者编号", default="1" if len(sorted_cands) == 1 else "").strip()
+        if raw_pick.lower() == "m":
+            raw_manual = Prompt.ask("请输入你的姓名或邮箱（多个用英文逗号分隔）", default=",".join(config.git.authors))
+            selected_tokens = [x.strip() for x in raw_manual.split(",") if x.strip()]
+        elif raw_pick:
+            for part in raw_pick.split(","):
+                part = part.strip()
+                if part.isdigit():
+                    i = int(part)
+                    if 1 <= i <= min(20, len(sorted_cands)):
+                        name, email = sorted_cands[i - 1][0]
+                        if email and email not in selected_tokens:
+                            selected_tokens.append(email)
+                        elif name and name not in selected_tokens:
+                            selected_tokens.append(name)
+        else:
+            # 保留原有配置；若原有为空则留空由 git config 自动探测
+            selected_tokens = list(config.git.authors)
+    else:
+        console.print("[dim]暂未探测到历史提交作者，可手动输入你的 Git 姓名或邮箱（留空则自动读取本机 git config）。[/dim]")
+        raw_manual = Prompt.ask(
+            "你的 Git 姓名或邮箱（多个用英文逗号分隔，直接回车留空）",
+            default=",".join(config.git.authors),
+        ).strip()
+        selected_tokens = [x.strip() for x in raw_manual.split(",") if x.strip()]
+
+    config.git.authors = selected_tokens
+    if selected_tokens:
+        console.print(f"[green]✓[/green] 已设置作者过滤：{', '.join(selected_tokens)}")
+    else:
+        console.print("[green]✓[/green] 作者过滤留空（运行时自动读取本机 git config user.name/email）")
+
+
+def configure_api_and_login_interactive(console: Console, config: AppConfig) -> None:
+    """交互式配置小程序接入模式（Mock / Real）与登录凭证（Token / Cookie 写入 .env）。"""
+    console.print()
+    console.print("[bold cyan]步骤：公司小程序接口与登录设置[/bold cyan]")
+    console.print("  [1] Mock 本地样本模式（无需抓包登录，先体验完整生成与预览流程）")
+    console.print("  [2] Real 真实小程序后端（配置接口地址与 Token / Cookie 登录态）")
+
+    default_mode = "2" if config.mode == "real" else "1"
+    choice = Prompt.ask("请选择接入模式", choices=["1", "2"], default=default_mode)
+
+    if choice == "1":
+        config.mode = "mock"
+        console.print("[green]✓[/green] 已设置为 Mock 本地样本模式（后续随时可在菜单 [4] 切换并登录真实接口）。")
+        return
+
+    config.mode = "real"
+    base_url = Prompt.ask(
+        "小程序后端 Base URL（如 https://perf.company.internal）",
+        default=config.effective_api_base_url,
+    ).strip().rstrip("/")
+    if base_url:
+        config.api.base_url = base_url
+
+    console.print(
+        "[dim]提示：登录凭证（Token / Cookie）仅保存到本地 .env，绝不会写入 config.yaml。[/dim]"
+    )
+    if config.secrets.has_credentials():
+        console.print(
+            f"[dim]当前已登录：Token={mask_secret(config.secrets.token)} | Cookie={mask_secret(config.secrets.cookie)}[/dim]"
+        )
+
+    token = Prompt.ask(
+        "小程序 Token（输入不回显；直接回车保留当前/跳过）",
+        password=True,
+        default="",
+    ).strip()
+    cookie = Prompt.ask(
+        "小程序 Cookie（如接口依赖 Cookie 鉴权，输入不回显；不需要直接回车跳过）",
+        password=True,
+        default="",
+    ).strip()
+
+    env_updates: dict[str, str] = {"PERF_API_BASE_URL": config.api.base_url}
+    if token:
+        env_updates["PERF_API_TOKEN"] = token
+        header_name = Prompt.ask("Token 请求头名称", default=config.secrets.token_header or "Authorization").strip()
+        prefix = Prompt.ask("Token 前缀（不需要请输 none）", default=config.secrets.token_prefix)
+        env_updates["PERF_API_TOKEN_HEADER"] = header_name or "Authorization"
+        env_updates["PERF_API_TOKEN_PREFIX"] = "" if prefix.strip().lower() == "none" else prefix
+    if cookie:
+        env_updates["PERF_API_COOKIE"] = cookie
+
+    if Confirm.ask("是否现在自定义小程序接口路径？（默认可先跳过）", default=False):
+        eps = config.api.endpoints
+        eps.list_forms.path = Prompt.ask("绩效列表查询路径 (GET)", default=eps.list_forms.path).strip()
+        eps.get_form_detail.path = Prompt.ask("绩效详情查询路径 (GET)", default=eps.get_form_detail.path).strip()
+
+        for label, attr in (("保存自评草稿路径 (POST)", "save_review_draft"), ("保存下月目标草稿路径 (POST)", "save_plan_draft")):
+            current_ep: EndpointConfig = getattr(eps, attr)
+            while True:
+                new_path = Prompt.ask(label, default=current_ep.path).strip()
+                candidate = EndpointConfig(method=current_ep.method, path=new_path)
+                try:
+                    assert_safe_draft_endpoint(candidate, config.api.forbidden_path_keywords)
+                    current_ep.path = new_path
+                    break
+                except UnsafeEndpointError as exc:
+                    console.print(f"[bold red]{exc}[/bold red]")
+
+    update_env_file(config.env_file_path, env_updates)
+    reload_secrets(config)
+    console.print(f"[green]✓[/green] 小程序真实接口配置与登录凭证已安全保存至 {config.env_file_path.name}")
+
+
+# ============================================================
+# 完整首次初始化向导 & 日常配置管理子菜单
+# ============================================================
+
+
+def run_initial_setup_wizard(console: Console, config: AppConfig) -> AppConfig:
+    """运行完整的首次交互式配置与登录向导，完成后自动持久化保存。"""
+    console.print()
+    console.print(
+        Panel(
+            "欢迎使用 [bold]perf-copilot[/bold]！\n"
+            "检测到这是你第一次运行（尚未完成初始化配置）。\n"
+            "接下来只需 3 步交互引导，配置好后会自动保存，[bold green]以后每次双击直接生成绩效，无需重复配置[/bold green]。\n"
+            "[dim]• 仓库路径/作者过滤保存在 config.yaml\n"
+            "• 账号密码/Token/Cookie 全部隔离保存在 .env（已加入 .gitignore）[/dim]",
+            title="[bold cyan]首次使用 · 交互式配置与登录向导[/bold cyan]",
+            border_style="cyan",
+        )
+    )
+
+    configure_repos_interactive(console, config, is_initial=True)
+    configure_authors_interactive(console, config)
+    configure_api_and_login_interactive(console, config)
+
+    config.configured = True
+    save_config(config)
+    reload_secrets(config)
+
+    console.print()
+    print_config_overview(console, config)
+    console.print(
+        Panel(
+            f"[bold green]✓ 初始化配置已全部保存！[/bold green]\n"
+            f"• 配置文件：{config.config_path}\n"
+            f"• 凭证文件：{config.env_file_path}（若配置了密码/Token）\n"
+            "后续如需修改仓库或更新登录态，随时在主菜单选 [bold][4][/bold] 即可。",
+            border_style="green",
+        )
+    )
+    return config
+
+
+def run_settings_menu(
+    console: Console,
+    config: AppConfig,
+    *,
+    month: str,
+    dry_run: bool,
+    api_mode: str,
+) -> tuple[str, bool, str]:
+    """日常配置与登录管理菜单（修改后立即持久化，下次生效）。"""
+    while True:
+        console.print()
+        console.print("[bold cyan]配置与登录管理（所有更改自动保存）[/bold cyan]")
+        console.print("  [1] 查看当前配置与登录状态（脱敏）")
+        console.print("  [2] 管理代码仓库（新增本地/远程仓库、删除仓库）")
+        console.print("  [3] 自动探测 / 修改我的 Git 作者身份")
+        console.print("  [4] 配置 / 更新 Git HTTPS 登录账号密码")
+        console.print("  [5] 配置 / 更新小程序模式与登录 Token/Cookie")
+        console.print(f"  [6] 切换 Dry-Run 开关（当前：{'开启' if dry_run else '关闭'}）")
+        console.print(f"  [7] 修改当前考核月份（当前：{month}）")
+        console.print("  [8] 重新运行完整初始化向导")
+        console.print("  [0] 返回主菜单")
+
+        sub = Prompt.ask("请选择", choices=["1", "2", "3", "4", "5", "6", "7", "8", "0"], default="0")
+        if sub == "0":
+            return month, dry_run, api_mode
+        if sub == "1":
+            print_config_overview(console, config)
+        elif sub == "2":
+            configure_repos_interactive(console, config, is_initial=False)
+            config.configured = True
+            save_config(config)
+            console.print("[green]✓[/green] 仓库配置已保存。")
+        elif sub == "3":
+            configure_authors_interactive(console, config)
+            config.configured = True
+            save_config(config)
+            console.print("[green]✓[/green] 作者过滤配置已保存。")
+        elif sub == "4":
+            configure_git_http_credentials(console, config)
+        elif sub == "5":
+            configure_api_and_login_interactive(console, config)
+            config.configured = True
+            save_config(config)
+            api_mode = config.mode
+            console.print("[green]✓[/green] 小程序配置与登录态已保存。")
+        elif sub == "6":
+            dry_run = not dry_run
+            console.print(f"[green]✓[/green] Dry-Run 已{'开启' if dry_run else '关闭'}。")
+        elif sub == "7":
+            raw_m = Prompt.ask("请输入考核月份（格式 YYYY-MM）", default=month)
+            try:
+                month = validate_month_str(raw_m)
+                console.print(f"[green]✓[/green] 当前考核月份已更新为：{month}")
+            except ValueError as exc:
+                console.print(f"[red]{exc}[/red]")
+        elif sub == "8":
+            run_initial_setup_wizard(console, config)
+            api_mode = config.mode

@@ -1,0 +1,737 @@
+"""perf-copilot 主入口：交互式菜单 + CLI 参数模式。
+
+支持：
+- 双击 `点我生成绩效.bat` 启动简洁交互菜单
+- 命令行模式：`python -m src.main --mode review|plan|both [--month YYYY-MM] [--dry-run] [--mock|--real]`
+
+【安全红线】
+1. 仅调用“保存草稿”接口，绝不调用正式提交/发起审批接口。
+2. 写入接口前必先在本地生成 preview.md 并展示摘要，等待终端输入 y 二次确认。
+3. `--dry-run` 仅生成本地归档文件，不发起任何写请求。
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import sys
+from pathlib import Path
+from typing import Literal
+
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+from rich.prompt import Prompt
+from rich.table import Table
+
+from src.agy_runner import AgyRunner, AgyRunnerError
+from src.api_client import (
+    ApiClientError,
+    PerfApiClient,
+    PlanDraft,
+    ReviewDraft,
+    UnsafeEndpointError,
+    create_api_client,
+)
+from src.capture_importer import import_capture_interactive
+from src.config import (
+    AppConfig,
+    get_current_month,
+    get_next_month,
+    load_config,
+    save_config,
+    validate_month_str,
+)
+from src.git_collector import GitCollector, GitCollectionResult, RepoAuthorsReport
+from src.live_capture import run_live_capture_and_import
+from src.prompt_builder import (
+    build_plan_prompt,
+    build_review_prompt,
+    load_notes,
+    render_plan_preview_md,
+    render_review_preview_md,
+)
+from src.setup_wizard import (
+    configure_api_and_login_interactive,
+    run_initial_setup_wizard,
+    run_settings_menu,
+)
+
+
+def _configure_windows_utf8() -> None:
+    """确保 Windows 终端与管道使用 UTF-8 编码，避免中文乱码。"""
+    for stream_name in ("stdout", "stderr", "stdin"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, io.UnsupportedOperation):
+                pass
+
+
+def create_console() -> Console:
+    return Console(highlight=False)
+
+
+# ============================================================
+# 本地归档与终端预览渲染
+# ============================================================
+
+
+def _save_local_artifacts(
+    output_root: Path,
+    month: str,
+    kind: Literal["review", "plan"],
+    draft_model: ReviewDraft | PlanDraft,
+    preview_md: str,
+) -> tuple[Path, Path, Path]:
+    """将草稿 JSON 与 Markdown 预览保存到 output/<YYYY-MM>/ 目录。"""
+    month_dir = output_root / month
+    month_dir.mkdir(parents=True, exist_ok=True)
+
+    json_path = month_dir / f"{kind}_draft.json"
+    kind_preview_path = month_dir / f"{kind}_preview.md"
+    latest_preview_path = month_dir / "preview.md"
+
+    json_path.write_text(
+        json.dumps(draft_model.model_dump(mode="json"), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    kind_preview_path.write_text(preview_md, encoding="utf-8")
+    latest_preview_path.write_text(preview_md, encoding="utf-8")
+    return json_path, kind_preview_path, latest_preview_path
+
+
+def _print_git_summary(console: Console, git_result: GitCollectionResult) -> None:
+    table = Table(title=f"Git 提交扫描结果（{git_result.period_label}）", box=box.ROUNDED, show_lines=False)
+    table.add_column("仓库", style="cyan", no_wrap=True)
+    table.add_column("来源", style="dim", no_wrap=True)
+    table.add_column("提交数", justify="right", style="green")
+    table.add_column("代码变更", justify="right")
+    table.add_column("状态 / 主要模块", style="white")
+
+    for r in git_result.repos:
+        src_label = "远程" if r.source_type == "remote" else "本地"
+        if r.warning and not r.commits:
+            table.add_row(r.repo_name, src_label, "0", "-", f"[yellow]{r.warning}[/yellow]")
+        else:
+            mods = ", ".join(m for m, _ in r.top_modules[:4]) if r.top_modules else "-"
+            if r.warning:
+                mods = f"{mods} [yellow]({r.warning})[/yellow]"
+            change_col = (
+                f"+{r.total_insertions}/-{r.total_deletions}"
+                if r.has_line_stats
+                else f"{sum(len(c.files) for c in r.commits)} 文件次"
+            )
+            table.add_row(
+                r.repo_name,
+                src_label,
+                str(len(r.commits)),
+                change_col,
+                mods,
+            )
+
+    console.print(table)
+
+
+def _print_authors_report(console: Console, reports: list[RepoAuthorsReport], period_desc: str) -> None:
+    table = Table(
+        title=f"仓库提交作者核对表（{period_desc}）",
+        box=box.ROUNDED,
+        show_lines=True,
+    )
+    table.add_column("仓库", style="cyan")
+    table.add_column("来源", style="dim", no_wrap=True)
+    table.add_column("作者姓名", style="bold")
+    table.add_column("邮箱")
+    table.add_column("提交数", justify="right")
+    table.add_column("是否命中当前过滤", no_wrap=True)
+
+    for rep in reports:
+        src_label = "远程" if rep.source_type == "remote" else "本地"
+        if rep.warning and not rep.authors:
+            table.add_row(rep.repo_name, src_label, "-", "-", "0", f"[yellow]{rep.warning}[/yellow]")
+            continue
+        if not rep.authors:
+            table.add_row(rep.repo_name, src_label, "(无提交)", "-", "0", "[dim]-[/dim]")
+            continue
+        for st in rep.authors:
+            badge = "[green]✓ 命中（会统计）[/green]" if st.matched_by_filter else "[dim]未命中（已排除）[/dim]"
+            table.add_row(
+                rep.repo_name,
+                src_label,
+                st.author_name,
+                st.author_email,
+                str(st.commit_count),
+                badge,
+            )
+
+    console.print(table)
+    console.print(
+        "[dim]提示：如发现自己的某个姓名或邮箱显示「未命中」，请把它添加到 config.yaml 的 git.authors 列表中。[/dim]"
+    )
+
+
+def _print_review_summary(
+    console: Console,
+    draft: ReviewDraft,
+    json_path: Path,
+    preview_path: Path,
+) -> None:
+    console.print(
+        Panel(
+            f"[bold]本月总结[/bold]：{draft.summary}\n"
+            f"[bold]加权建议自评分[/bold]：[green]{draft.weighted_self_score:.1f}[/green]\n"
+            f"[bold]本地预览文件[/bold]：{preview_path}\n"
+            f"[bold]本地 JSON 文件[/bold]：{json_path}",
+            title=f"[bold cyan]{draft.month} 当月绩效自评草稿摘要[/bold cyan]",
+            border_style="cyan",
+        )
+    )
+
+    table = Table(box=box.ROUNDED, show_lines=True)
+    table.add_column("目标ID", style="dim", no_wrap=True)
+    table.add_column("目标标题", style="bold")
+    table.add_column("权重", justify="right", no_wrap=True)
+    table.add_column("完成度", no_wrap=True)
+    table.add_column("自评分", justify="right", style="green", no_wrap=True)
+    table.add_column("完成情况摘要")
+
+    for item in draft.items:
+        short_res = item.actual_result if len(item.actual_result) <= 80 else item.actual_result[:77] + "..."
+        table.add_row(
+            item.item_id,
+            item.title,
+            f"{item.weight:g}%",
+            item.completion_rate,
+            f"{item.self_score:g}",
+            short_res,
+        )
+    console.print(table)
+
+    if draft.unmatched_work:
+        console.print("[yellow]提示 - 检测到原目标之外的额外产出（详见 preview.md）：[/yellow]")
+        for u in draft.unmatched_work[:5]:
+            console.print(f"  • {u}")
+
+
+def _print_plan_summary(
+    console: Console,
+    draft: PlanDraft,
+    json_path: Path,
+    preview_path: Path,
+) -> None:
+    total_weight = sum(item.weight for item in draft.items)
+    console.print(
+        Panel(
+            f"[bold]下月工作重心[/bold]：{draft.summary}\n"
+            f"[bold]目标条目数[/bold]：{len(draft.items)} 项 | [bold]总权重[/bold]：[green]{total_weight:g}%[/green]\n"
+            f"[bold]本地预览文件[/bold]：{preview_path}\n"
+            f"[bold]本地 JSON 文件[/bold]：{json_path}",
+            title=f"[bold magenta]{draft.month} 下月绩效目标草稿摘要[/bold magenta]",
+            border_style="magenta",
+        )
+    )
+
+    table = Table(box=box.ROUNDED, show_lines=True)
+    table.add_column("#", justify="right", style="dim", no_wrap=True)
+    table.add_column("分类", style="cyan", no_wrap=True)
+    table.add_column("目标标题", style="bold")
+    table.add_column("权重", justify="right", style="green", no_wrap=True)
+    table.add_column("预计节点", no_wrap=True)
+    table.add_column("验收标准")
+
+    for idx, item in enumerate(draft.items, start=1):
+        metric = item.target_metric if len(item.target_metric) <= 70 else item.target_metric[:67] + "..."
+        table.add_row(
+            str(idx),
+            item.category,
+            item.title,
+            f"{item.weight:g}%",
+            item.planned_deadline,
+            metric,
+        )
+    console.print(table)
+
+
+def _confirm_save_draft(
+    console: Console,
+    *,
+    action_label: str,
+    api_mode: str,
+    endpoint_path: str,
+    preview_path: Path,
+) -> bool:
+    """写接口前强交互二次确认：必须输入 y 才返回 True。"""
+    console.print(
+        Panel(
+            f"即将执行：[bold yellow]{action_label}（仅保存草稿，绝不发起正式提交/审批）[/bold yellow]\n"
+            f"当前 API 模式：[bold]{api_mode.upper()}[/bold] | 目标接口：[cyan]{endpoint_path}[/cyan]\n"
+            f"请先核对完整预览文件：[underline]{preview_path}[/underline]",
+            title="安全确认（输入 y 才调用保存草稿接口）",
+            border_style="yellow",
+        )
+    )
+    answer = console.input("[bold yellow]确认保存到草稿箱？请输入 y 确认（其他任意键取消）: [/bold yellow]").strip().lower()
+    return answer == "y"
+
+
+# ============================================================
+# 核心业务编排流程
+# ============================================================
+
+
+def run_review_flow(
+    config: AppConfig,
+    api_client: PerfApiClient,
+    console: Console,
+    *,
+    month: str,
+    dry_run: bool,
+    agy_runner: AgyRunner | None = None,
+) -> ReviewDraft:
+    """执行「当月绩效自评草稿」完整生成流程。"""
+    console.rule(f"[bold cyan]开始生成 {month} 当月绩效自评草稿[/bold cyan]")
+
+    with console.status("[cyan]正在拉取当月绩效考核表与历史写作范例...[/cyan]"):
+        form = api_client.get_form_by_month(month)
+        history_examples = api_client.get_recent_history_forms(limit=2, exclude_month=month, max_month=month)
+    if form is None:
+        raise ApiClientError(f"未在绩效列表中找到 {month} 的考核表，请确认月份或小程序接口返回数据。")
+    console.print(
+        f"[green]✓[/green] 已加载考核表：{form.title}（共 {len(form.items)} 项指标，已加载 {len(history_examples)} 份历史参考）"
+    )
+
+    with console.status(f"[cyan]正在扫描本地 Git 仓库 {month} 提交记录...[/cyan]"):
+        git_result = GitCollector(config).collect_for_month(month)
+    _print_git_summary(console, git_result)
+
+    notes_text = load_notes(config.notes_file_path)
+    if notes_text:
+        console.print(f"[green]✓[/green] 已带入手动补充池：{config.notes_file_path.name}（{len(notes_text)} 字）")
+    else:
+        console.print("[dim]• 未检测到补充备注内容（notes.md 为空或不存在）[/dim]")
+
+    prompt = build_review_prompt(
+        form=form,
+        git_result=git_result,
+        notes_text=notes_text,
+        history_examples=history_examples,
+    )
+    runner = agy_runner or AgyRunner(config.agy, log_dir=config.output_dir_path / month / "logs")
+
+    with console.status("[cyan]正在调用本地 agy CLI 生成当月自评草稿（可能需要数十秒）...[/cyan]"):
+        draft = runner.generate_structured(prompt, ReviewDraft)
+    console.print("[green]✓[/green] agy CLI 生成成功并通过 JSON 结构校验")
+
+    preview_md = render_review_preview_md(draft=draft, form=form, git_result=git_result)
+    json_path, kind_preview_path, latest_preview_path = _save_local_artifacts(
+        config.output_dir_path, month, "review", draft, preview_md
+    )
+    _print_review_summary(console, draft, json_path, latest_preview_path)
+    console.print(f"[dim]已同步归档：{kind_preview_path}[/dim]")
+
+    if dry_run:
+        console.print("[bold blue]ℹ Dry-Run 模式：仅生成本地草稿与 preview.md，已跳过写接口调用。[/bold blue]")
+        return draft
+
+    ep = config.api.endpoints.save_review_draft
+    confirmed = _confirm_save_draft(
+        console,
+        action_label=f"保存 {month} 当月绩效自评草稿",
+        api_mode=api_client.mode_name,
+        endpoint_path=f"{ep.method} {ep.path}",
+        preview_path=latest_preview_path,
+    )
+    if not confirmed:
+        console.print("[yellow]已取消调用保存草稿接口。本地草稿文件已保留。[/yellow]")
+        return draft
+
+    with console.status("[cyan]正在保存自评草稿...[/cyan]"):
+        res = api_client.save_review_draft(
+            draft,
+            confirmed=True,
+            output_month_dir=config.output_dir_path / month,
+        )
+    console.print(f"[bold green]✓ {res.message}[/bold green]（{res.endpoint}）")
+    if res.saved_payload_path:
+        console.print(f"[dim]模拟请求体已保存至：{res.saved_payload_path}[/dim]")
+    return draft
+
+
+def run_plan_flow(
+    config: AppConfig,
+    api_client: PerfApiClient,
+    console: Console,
+    *,
+    base_month: str,
+    dry_run: bool,
+    current_review: ReviewDraft | None = None,
+    agy_runner: AgyRunner | None = None,
+) -> PlanDraft:
+    """执行「下月绩效目标草稿」完整生成流程。
+
+    base_month 为当前参考月份（例如 2026-12），生成的目标月份为下个月（2027-01）。
+    """
+    target_month = get_next_month(base_month)
+    console.rule(f"[bold magenta]开始生成 {target_month} 下月绩效目标草稿（参考 {base_month} 模板）[/bold magenta]")
+
+    with console.status("[cyan]正在拉取参考绩效表模板与历史范例...[/cyan]"):
+        template_form = api_client.get_latest_template_form(preferred_month=base_month)
+        history_examples = api_client.get_recent_history_forms(
+            limit=2,
+            exclude_month=template_form.month,
+            max_month=template_form.month,
+        )
+    console.print(
+        f"[green]✓[/green] 已加载参考模板：{template_form.title}（{template_form.month}，{len(template_form.items)} 项，另载入 {len(history_examples)} 份历史参考）"
+    )
+
+    with console.status(f"[cyan]正在扫描近 {config.git.plan_lookback_days} 天 Git 工作进展...[/cyan]"):
+        git_result = GitCollector(config).collect_recent()
+    _print_git_summary(console, git_result)
+
+    notes_text = load_notes(config.notes_file_path)
+    if notes_text:
+        console.print(f"[green]✓[/green] 已带入手动补充池：{config.notes_file_path.name}（{len(notes_text)} 字）")
+    else:
+        console.print("[dim]• 未检测到补充备注内容（notes.md 为空或不存在）[/dim]")
+
+    prompt = build_plan_prompt(
+        template_form=template_form,
+        target_month=target_month,
+        git_result=git_result,
+        notes_text=notes_text,
+        current_review=current_review,
+        history_examples=history_examples,
+    )
+    runner = agy_runner or AgyRunner(config.agy, log_dir=config.output_dir_path / target_month / "logs")
+
+    with console.status("[cyan]正在调用本地 agy CLI 生成下月目标草稿（可能需要数十秒）...[/cyan]"):
+        draft = runner.generate_structured(prompt, PlanDraft)
+    console.print("[green]✓[/green] agy CLI 生成成功并通过权重总和(=100)与 JSON 结构校验")
+
+    preview_md = render_plan_preview_md(draft=draft, template_form=template_form, git_result=git_result)
+    json_path, kind_preview_path, latest_preview_path = _save_local_artifacts(
+        config.output_dir_path, target_month, "plan", draft, preview_md
+    )
+    _print_plan_summary(console, draft, json_path, latest_preview_path)
+    console.print(f"[dim]已同步归档：{kind_preview_path}[/dim]")
+
+    if dry_run:
+        console.print("[bold blue]ℹ Dry-Run 模式：仅生成本地草稿与 preview.md，已跳过写接口调用。[/bold blue]")
+        return draft
+
+    # 写入前检查小程序中是否已存在同月记录（避免重复创建或误覆盖）
+    try:
+        existing_same_month = [f for f in api_client.list_forms() if f.month == target_month]
+    except ApiClientError:
+        existing_same_month = []
+    if existing_same_month:
+        ex = existing_same_month[0]
+        console.print(
+            Panel(
+                f"检测到小程序中已存在 [bold]{target_month}[/bold] 的绩效表：\n"
+                f"• ID：`{ex.form_id}` | 标题：{ex.title} | 状态：[yellow]{ex.status}[/yellow]\n"
+                "如果这是你之前手动创建的测试草稿，建议先在小程序中删除后再写入，避免出现重复草稿。",
+                title="重复月份提醒",
+                border_style="yellow",
+            )
+        )
+
+    ep = config.api.endpoints.save_plan_draft
+    confirmed = _confirm_save_draft(
+        console,
+        action_label=f"保存 {target_month} 下月绩效目标草稿",
+        api_mode=api_client.mode_name,
+        endpoint_path=f"{ep.method} {ep.path}",
+        preview_path=latest_preview_path,
+    )
+    if not confirmed:
+        console.print("[yellow]已取消调用保存草稿接口。本地草稿文件已保留。[/yellow]")
+        return draft
+
+    with console.status("[cyan]正在保存下月目标草稿...[/cyan]"):
+        res = api_client.save_plan_draft(
+            draft,
+            confirmed=True,
+            output_month_dir=config.output_dir_path / target_month,
+        )
+    console.print(f"[bold green]✓ {res.message}[/bold green]（{res.endpoint}）")
+    if res.saved_payload_path:
+        console.print(f"[dim]模拟请求体已保存至：{res.saved_payload_path}[/dim]")
+    return draft
+
+
+def execute_mode(
+    config: AppConfig,
+    console: Console,
+    *,
+    mode: Literal["review", "plan", "both"],
+    month: str,
+    dry_run: bool,
+    api_mode_override: str | None = None,
+) -> int:
+    """按指定模式执行任务并返回退出码。"""
+    api_client = create_api_client(config, force_mode=api_mode_override)
+    try:
+        if mode == "review":
+            run_review_flow(config, api_client, console, month=month, dry_run=dry_run)
+        elif mode == "plan":
+            run_plan_flow(config, api_client, console, base_month=month, dry_run=dry_run)
+        elif mode == "both":
+            review_draft = run_review_flow(config, api_client, console, month=month, dry_run=dry_run)
+            console.print()
+            run_plan_flow(
+                config,
+                api_client,
+                console,
+                base_month=month,
+                dry_run=dry_run,
+                current_review=review_draft,
+            )
+        else:
+            raise ValueError(f"不支持的模式: {mode}")
+        return 0
+    except UnsafeEndpointError as exc:
+        console.print(Panel(str(exc), title="安全红线拦截", border_style="bold red"))
+        return 2
+    except (ApiClientError, AgyRunnerError, ValueError, FileNotFoundError) as exc:
+        console.print(Panel(str(exc), title="执行失败", border_style="red"))
+        return 1
+    except KeyboardInterrupt:
+        console.print("\n[yellow]已由用户中断操作。[/yellow]")
+        return 130
+
+
+# ============================================================
+# 交互式菜单（双击 点我生成绩效.bat 进入）
+# ============================================================
+
+
+def run_interactive_menu(
+    config: AppConfig,
+    console: Console,
+    *,
+    initial_month: str,
+    initial_dry_run: bool,
+    initial_api_mode: str,
+    api_mode_forced: bool = False,
+) -> int:
+    month = initial_month
+    dry_run = initial_dry_run
+    api_mode = initial_api_mode
+
+    # 首次点击尚未配置时，自动提示并进入交互式配置/登录向导；配置完成后后续不再重复弹窗
+    if config.needs_initial_setup:
+        run_initial_setup_wizard(console, config)
+        if not api_mode_forced:
+            api_mode = config.mode
+    elif api_mode == "real" and not config.secrets.has_credentials():
+        console.print(
+            Panel(
+                "当前处于 [bold]REAL（真实接口）[/bold] 模式，但尚未检测到小程序登录凭证（Token / Cookie）。\n"
+                "现在为你打开登录配置：",
+                title="需要先登录小程序",
+                border_style="yellow",
+            )
+        )
+        configure_api_and_login_interactive(console, config)
+        save_config(config)
+        if not api_mode_forced:
+            api_mode = config.mode
+
+    while True:
+        next_month = get_next_month(month)
+        notes_exists = config.notes_file_path.is_file()
+        mode_badge = "[bold yellow]MOCK（本地样本）[/bold yellow]" if api_mode == "mock" else "[bold green]REAL（真实接口）[/bold green]"
+        dry_badge = "[bold blue]开启（仅生成本地预览）[/bold blue]" if dry_run else "[bold white]关闭（确认 y 后保存草稿）[/bold white]"
+
+        status_text = (
+            f"当前考核月份：[bold cyan]{month}[/bold cyan]（下月目标对应：[bold magenta]{next_month}[/bold magenta]）\n"
+            f"API 连接模式：{mode_badge}  |  Dry-Run：{dry_badge}\n"
+            f"已配置仓库数：[bold]{len(config.git.repos)}[/bold] 个  |  "
+            f"作者过滤：[bold]{', '.join(config.git.authors) if config.git.authors else '自动'}[/bold]  |  "
+            f"补充备注：{'[green]已就绪[/green]' if notes_exists else '[dim]未创建[/dim]'}\n"
+            "[dim]安全承诺：仅保存草稿，绝不调用正式提交/审批接口；写入前必经 preview.md 预览与 y 确认。[/dim]"
+        )
+
+        console.print()
+        console.print(Panel(status_text, title="[bold]perf-copilot · 本地绩效草稿生成工具[/bold]", border_style="bright_blue"))
+        console.print("  [bold cyan][1][/bold cyan] 生成当月绩效自评草稿")
+        console.print("  [bold magenta][2][/bold magenta] 生成下月绩效目标草稿")
+        console.print("  [bold green][3][/bold green] 一次性生成「当月自评 + 下月目标」")
+        console.print("  [dim][4] 交互式配置与登录管理（增删仓库 / 作者 / 登录 / Dry-Run / 月份）[/dim]")
+        console.print("  [dim][5] 查看各仓库提交作者列表（核对多人协作作者过滤）[/dim]")
+        console.print("  [bold yellow][6][/bold yellow] [yellow]一键内置抓包对接微信小程序接口（自动录制并导入）[/yellow]")
+        console.print("  [dim][0] 退出[/dim]")
+        console.print()
+
+        choice = Prompt.ask("请选择操作", choices=["1", "2", "3", "4", "5", "6", "0"], default="1")
+        if choice == "0":
+            console.print("[dim]已退出 perf-copilot，再见。[/dim]")
+            return 0
+        if choice == "1":
+            execute_mode(config, console, mode="review", month=month, dry_run=dry_run, api_mode_override=api_mode)
+        elif choice == "2":
+            execute_mode(config, console, mode="plan", month=month, dry_run=dry_run, api_mode_override=api_mode)
+        elif choice == "3":
+            execute_mode(config, console, mode="both", month=month, dry_run=dry_run, api_mode_override=api_mode)
+        elif choice == "5":
+            with console.status(f"[cyan]正在扫描各仓库 {month} 提交作者列表...[/cyan]"):
+                author_reports = GitCollector(config).list_authors(month=month)
+            _print_authors_report(console, author_reports, period_desc=f"{month} 全月")
+        elif choice == "6":
+            console.print("\n[bold cyan]对接公司微信小程序接口[/bold cyan]")
+            console.print("  [1] 一键启动内置抓包录制（推荐，无需外部抓包软件）")
+            console.print("  [2] 导入已有的 .har / .jsonl 抓包文件")
+            console.print("  [0] 返回主菜单")
+            cap_choice = Prompt.ask("请选择", choices=["1", "2", "0"], default="1")
+            if cap_choice == "1":
+                run_live_capture_and_import(console, config)
+            elif cap_choice == "2":
+                import_capture_interactive(console, config)
+            if not api_mode_forced:
+                api_mode = config.mode
+        elif choice == "4":
+            month, dry_run, api_mode = run_settings_menu(
+                console,
+                config,
+                month=month,
+                dry_run=dry_run,
+                api_mode=api_mode,
+            )
+
+
+# ============================================================
+# CLI 参数解析
+# ============================================================
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="perf-copilot",
+        description="手动触发的本地绩效草稿生成工具（仅保存草稿，绝不正式提交审批）",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["review", "plan", "both"],
+        default=None,
+        help="生成模式：review（当月自评）| plan（下月目标）| both（两者连续生成）；省略则进入交互式菜单",
+    )
+    parser.add_argument(
+        "--month",
+        default=None,
+        help="考核基准月份（YYYY-MM，默认当前月份；plan 模式将基于该月模板生成下月目标）",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅在本地生成 JSON 与 preview.md 预览，不调用任何保存草稿写接口",
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--mock",
+        action="store_true",
+        help="强制使用 mock/ 本地样本模式（覆盖 config.yaml）",
+    )
+    mode_group.add_argument(
+        "--real",
+        action="store_true",
+        help="强制使用真实小程序后端 API 模式（覆盖 config.yaml）",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="指定自定义 config.yaml 路径",
+    )
+    parser.add_argument(
+        "--list-authors",
+        action="store_true",
+        help="仅扫描并列出各仓库的提交作者及过滤命中情况（方便核对多人协作 git.authors 配置）",
+    )
+    parser.add_argument(
+        "--setup",
+        action="store_true",
+        help="立即启动交互式初始化配置与登录向导（保存后后续不再重复提示）",
+    )
+    parser.add_argument(
+        "--capture",
+        action="store_true",
+        help="启动内置微信小程序抓包录制并自动导入接口与登录态（结束后自动恢复系统代理）",
+    )
+    parser.add_argument(
+        "--import-har",
+        default=None,
+        help="导入抓包导出的 .har 或 .jsonl 文件，自动识别小程序接口并提取登录态到 .env",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_windows_utf8()
+    console = create_console()
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        config = load_config(args.config)
+    except Exception as exc:
+        console.print(Panel(f"配置文件加载失败：{exc}", title="启动失败", border_style="red"))
+        return 1
+
+    try:
+        month = validate_month_str(args.month) if args.month else get_current_month()
+    except ValueError as exc:
+        console.print(Panel(str(exc), title="参数错误", border_style="red"))
+        return 1
+
+    if args.setup:
+        run_initial_setup_wizard(console, config)
+        return 0
+
+    if args.capture:
+        run_live_capture_and_import(console, config)
+        return 0
+
+    if args.import_har:
+        import_capture_interactive(console, config, capture_file=Path(args.import_har).expanduser().resolve())
+        return 0
+
+    if args.list_authors:
+        period_desc = f"{month} 全月" if args.month else "近 90 天"
+        with console.status(f"[cyan]正在扫描各仓库（{period_desc}）提交作者...[/cyan]"):
+            reports = GitCollector(config).list_authors(month=month if args.month else None)
+        _print_authors_report(console, reports, period_desc=period_desc)
+        return 0
+
+    api_mode_forced = bool(args.mock or args.real)
+    api_mode = config.mode
+    if args.mock:
+        api_mode = "mock"
+    elif args.real:
+        api_mode = "real"
+
+    if args.mode is None:
+        return run_interactive_menu(
+            config,
+            console,
+            initial_month=month,
+            initial_dry_run=args.dry_run,
+            initial_api_mode=api_mode,
+            api_mode_forced=api_mode_forced,
+        )
+
+    return execute_mode(
+        config,
+        console,
+        mode=args.mode,
+        month=month,
+        dry_run=args.dry_run,
+        api_mode_override=api_mode,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

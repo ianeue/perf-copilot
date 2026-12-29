@@ -1,0 +1,117 @@
+# perf-copilot
+
+纯手动触发的 Windows 本地绩效草稿生成工具。不做任何定时任务、不做后台常驻——想写绩效时双击 `点我生成绩效.bat` 或运行命令行即可，自动结合 **公司小程序考核表 + 本地多仓库 Git 提交记录 + 手动补充笔记（`notes.md`）**，通过本地 `agy cli` 生成结构化绩效草稿并保存至草稿箱。
+
+## 核心特性
+
+- **两种草稿模式 + 一键连跑**：
+  - `[1]` **当月绩效自评草稿（`review`）**：拉取当月已有考核目标 + 扫描当月本地 Git 提交 + 读取 `notes.md` → 生成逐项完成情况、支撑依据与建议自评。
+  - `[2]` **下月绩效目标草稿（`plan`）**：拉取当月/历史考核表作为格式模板 + 扫描近期 Git 进展 + 读取 `notes.md` → 生成权重严格合计 100%、符合 SMART 原则的下月目标草稿。
+  - `[3]` **一次性生成「当月自评 + 下月目标」（`both`）**：先生成当月自评，再将当月总结与遗留项自动衔接给下月目标规划。
+- **三重安全红线**：
+  1. **只存草稿，绝不提交审批**：代码层不含任何提交/审批方法，且写请求发送前强制校验 URL 路径不含 `submit`、`approve`、`confirm`、`publish`、`audit` 等高危关键词。
+  2. **先预览，再二次确认**：每次生成均先在 `output/<YYYY-MM>/` 落盘 JSON 与 `preview.md`，在终端展示摘要，**必须人工输入 `y`** 才调用保存草稿接口；支持 `--dry-run` 只生成本地文件不发写请求。
+  3. **鉴权完全隔离**：Token / Cookie / 附加 Header 全部存放在 `.env`（已加入 `.gitignore`），严禁写入 `config.yaml` 或源码。
+- **Windows UTF-8 友好**：启动脚本与子进程均显式使用 UTF-8 编码，规避中文提交信息与终端输出乱码。
+
+---
+
+## 目录结构
+
+```text
+perf-copilot/
+├── 点我生成绩效.bat          # Windows 一键双击启动入口（支持创建桌面快捷方式）
+├── config.yaml              # 仓库路径、Git作者过滤、agy调用模板、API端点配置
+├── notes.md                 # 手动补充池（非代码工作、下月重点方向，自动带入）
+├── .env.example             # 敏感鉴权配置模板（复制为 .env 使用）
+├── mock/                    # 抓包前的本地测试样本 JSON
+├── output/                  # 每次生成的草稿归档（按 YYYY-MM 保存 .json 与 .md 预览）
+├── src/
+│   ├── config.py            # 配置加载、校验与安全持久化
+│   ├── setup_wizard.py      # 首次交互式配置与登录向导（零手改配置文件）
+│   ├── live_capture.py      # 内置微信小程序抓包录制控制器（自动托管系统代理与证书）
+│   ├── mitm_addon.py        # mitmproxy 实时过滤录制插件（过滤静态与微信噪声）
+│   ├── capture_importer.py  # 抓包结果自动解析与登录态导入器（.jsonl / .har）
+│   ├── git_collector.py     # 多仓库 Git 提交记录提取器（本地单仓/多子仓/远程）
+│   ├── api_client.py        # 小程序后端 API 适配层（mock / real 切换 + 安全护栏）
+│   ├── agy_runner.py        # 本地 agy cli 调用与 JSON 解析校验器
+│   ├── prompt_builder.py    # 当月自评 & 下月目标提示词模板与 Markdown 预览渲染
+│   └── main.py              # 交互式菜单 + CLI 参数入口
+├── tests/                   # 单元测试与端到端冒烟测试
+└── README.md
+```
+
+---
+
+## 快速上手
+
+### 1. 安装依赖（Python 3.10+）
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+确认本机 `git` 与 `agy` 已可用：
+
+```powershell
+git --version
+agy --help
+```
+
+### 2. 直接双击启动（首次运行自动引导交互配置与登录，无需手改文件）
+
+直接双击项目根目录的 **`点我生成绩效.bat`**（可右键发送到桌面建快捷方式）：
+- **第一次点击尚未配置时**：自动弹出「首次使用配置与登录向导」，按提示 3 步完成：
+  1. 添加代码仓库（支持把本地文件夹直接拖入窗口，自动识别单仓/多子仓父目录；也支持添加 HTTPS/SSH 远程仓库并隐藏输入账号密码）。
+  2. 自动探测仓库中的提交作者，按编号勾选属于你自己的作者身份（多人协作精准过滤）。
+  3. 选择小程序模式（先用 Mock 体验，或配置 Real 真实后端与 Token/Cookie 登录态）。
+- **配置完成后自动落盘**：非敏感配置保存到 `config.yaml`（标记 `configured: true`），账号密码/Token/Cookie 全部隔离保存到 `.env`，**后续每次双击直接进入主菜单生成绩效，无需再配置**。
+- 后续随时可在主菜单选 **`[4]`**（或运行 `python -m src.main --setup`）增删仓库、切换模式或更新登录态。
+
+交互式主菜单：
+- `[1]` 生成当月绩效自评草稿
+- `[2]` 生成下月绩效目标草稿
+- `[3]` 一次性生成「当月自评 + 下月目标」
+- `[4]` 交互式配置与登录管理（增删仓库 / 作者 / 登录 / Dry-Run / 月份）
+- `[5]` 查看各仓库提交作者列表（核对多人协作作者过滤）
+- `[6]` 一键内置抓包对接微信小程序接口（自动录制、自动恢复系统代理、自动提取登录态到 `.env`）
+
+#### 方式 B：命令行参数模式
+
+```powershell
+# 使用 mock 本地样本 + 仅本地预览（最安全的首次体验）
+.venv\Scripts\python.exe -m src.main --mode review --month 2026-12 --mock --dry-run
+
+# 生成下月目标草稿（基于 2026-12 模板生成 2027-01 目标）
+.venv\Scripts\python.exe -m src.main --mode plan --month 2026-12 --mock --dry-run
+
+# 一次性生成当月自评 + 下月目标（确认 y 后模拟保存草稿）
+.venv\Scripts\python.exe -m src.main --mode both --month 2026-12 --mock
+
+# 接入真实小程序后端后运行
+.venv\Scripts\python.exe -m src.main --mode review --real
+```
+
+---
+
+## 抓包接入真实小程序后端指南
+
+1. 复制 `.env.example` 为 `.env`，填入抓包获取的 `PERF_API_BASE_URL`、`PERF_API_TOKEN`（或 `PERF_API_COOKIE`）及必要的 `PERF_API_EXTRA_HEADERS_JSON`。
+2. 在 `config.yaml` 的 `api.endpoints` 中填入真实接口路径：
+   - `list_forms`：绩效表列表查询接口
+   - `get_form_detail`：单张考核表详情查询接口
+   - `save_review_draft`：**自评保存草稿接口**（严禁填提交/审批接口）
+   - `save_plan_draft`：**目标保存草稿接口**（严禁填提交/审批接口）
+3. 如公司接口的 JSON 字段名与默认样本不同，只需调整 `src/api_client.py` 中的：
+   - `build_review_draft_payload()` / `build_plan_draft_payload()`（请求体字段映射）
+   - `RealPerfApiClient.list_forms()` / `get_form_detail()`（响应字段映射）
+4. 先加 `--dry-run --real` 验证拉取和生成是否正常，确认 `output/<YYYY-MM>/preview.md` 无误后再去掉 `--dry-run`，输入 `y` 保存草稿。
+
+---
+
+## 运行测试
+
+```powershell
+.venv\Scripts\python.exe -m pytest -v
+```

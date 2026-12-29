@@ -1,0 +1,72 @@
+# ============================================================
+# perf-copilot 核心配置模板（首次运行会自动复制为 config.yaml 并引导交互式配置）
+# 说明：所有密码 / Token / Cookie 均存放在 .env，切勿写在此处
+# ============================================================
+
+configured: false
+mode: mock
+
+git:
+  repos:
+    - type: local
+      name: "perf-copilot"
+      path: "."
+      scan_all_branches: true
+      auto_fetch: false
+      discover_subrepos: auto
+      max_depth: 2
+      include_merges: false
+  authors: []
+  cache_dir: ".cache/repos"
+  max_commits_per_repo: 200
+  include_diff_stat: true
+  plan_lookback_days: 45
+
+notes:
+  path: "notes.md"
+
+agy:
+  command: "agy"
+  args_template:
+    - "--output-format"
+    - "json"
+    - "--disable-slash-commands"
+    - "--mode"
+    - "plan"
+    - "-p=请严格按照标准输入（stdin）中的完整提示词、真实素材与 JSON Schema 执行任务，仅输出一个合法的纯 JSON 对象，不要输出任何额外说明。"
+  model: ""
+  effort: ""
+  use_json_schema: true
+  timeout_seconds: 180
+  max_retries: 2
+
+api:
+  base_url: "https://perf-api.your-company.internal"
+  timeout_seconds: 20
+  verify_ssl: true
+  mock_dir: "mock"
+  endpoints:
+    list_forms:
+      method: "GET"
+      path: "/api/perf/forms"
+    get_form_detail:
+      method: "GET"
+      path: "/api/perf/forms/{form_id}"
+    save_review_draft:
+      method: "POST"
+      path: "/api/perf/review/draft"
+    save_plan_draft:
+      method: "POST"
+      path: "/api/perf/plan/draft"
+  forbidden_path_keywords:
+    - "submit"
+    - "approve"
+    - "approval"
+    - "confirm"
+    - "finalize"
+    - "publish"
+    - "audit"
+    - "commit"
+
+output:
+  dir: "output"

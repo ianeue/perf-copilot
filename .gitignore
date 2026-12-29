@@ -1,0 +1,31 @@
+# Sensitive credentials & local personal config (NEVER commit .env or personal config.yaml)
+.env
+.env.*
+!.env.example
+config.yaml
+
+# Generated draft outputs & logs
+output/
+
+# Remote Git bare mirror cache
+.cache/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
