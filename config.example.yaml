@@ -25,19 +25,43 @@ git:
 notes:
   path: "notes.md"
 
-agy:
-  command: "agy"
-  args_template:
-    - "--input-format"
-    - "stream-json"
-    - "--output-format"
-    - "stream-json"
-    - "--disable-slash-commands"
-  model: ""
-  effort: ""
-  use_json_schema: true
-  timeout_seconds: 180
-  max_retries: 2
+ai:
+  # 可选：agy | cursor | codex（首次启动向导会根据本机已安装环境自动推荐，也可在菜单随时切换）
+  provider: "agy"
+  agy:
+    command: "agy"
+    args_template:
+      - "--input-format"
+      - "stream-json"
+      - "--output-format"
+      - "stream-json"
+      - "--disable-slash-commands"
+    model: ""
+    effort: ""
+    use_json_schema: true
+    timeout_seconds: 180
+    max_retries: 2
+  cursor:
+    # 留空时自动探测 cursor-agent / agent（注意：不含桌面编辑器命令 cursor）
+    command: ""
+    args_template:
+      - "-p"
+      - "--output-format"
+      - "json"
+    model: ""
+    timeout_seconds: 180
+    max_retries: 2
+  codex:
+    command: "codex"
+    args_template:
+      - "exec"
+      - "-"
+      - "--skip-git-repo-check"
+    model: ""
+    reasoning_effort: ""
+    use_output_schema: true
+    timeout_seconds: 180
+    max_retries: 2
 
 api:
   base_url: "https://miniapi.seamaty.net"

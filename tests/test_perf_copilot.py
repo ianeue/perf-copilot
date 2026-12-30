@@ -853,7 +853,30 @@ def test_first_run_setup_wizard_persists_config_and_env_without_leaking_secrets(
     # 模拟向导交互输入：
     # 1) 添加本地目录（带拖拽引号） -> 名称回车 -> 退出仓库步骤
     # 2) 选择作者编号 1
-    # 3) 选择 Real 模式 -> Base URL -> Token -> Cookie留空 -> Header -> Prefix
+    # 3) 选择 AI CLI 引擎编号 3 (Codex CLI，已模拟为已安装)
+    # 4) 选择 Real 模式 -> Base URL -> Token -> Cookie留空 -> Header -> Prefix
+    from src.ai_runner import ProviderStatus
+
+    monkeypatch.setattr(
+        "src.setup_wizard.detect_all_providers",
+        lambda _ai: [
+            ProviderStatus("agy", "agy CLI (Antigravity)", False, "", "未安装"),
+            ProviderStatus("cursor", "Cursor CLI (agent)", False, "", "未安装"),
+            ProviderStatus("codex", "Codex CLI (OpenAI)", True, r"C:\npm\codex.cmd", "已就绪"),
+        ],
+    )
+    monkeypatch.setattr("src.setup_wizard.pick_recommended_provider", lambda _ai: "codex")
+    monkeypatch.setattr(
+        "src.setup_wizard.detect_provider",
+        lambda provider, _ai=None: ProviderStatus(
+            provider,
+            f"{provider} CLI",
+            provider == "codex",
+            r"C:\npm\codex.cmd" if provider == "codex" else "",
+            "已就绪" if provider == "codex" else "未安装",
+        ),
+    )
+
     prompt_answers = iter(
         [
             "1",                              # 添加本地项目目录
@@ -861,6 +884,7 @@ def test_first_run_setup_wizard_persists_config_and_env_without_leaking_secrets(
             "Demo.MES.App",                   # 仓库显示名
             "0",                              # 完成仓库配置
             "1",                              # 勾选自动探测到的第 1 位作者（张三）
+            "3",                              # 选择 AI 引擎：Codex CLI
             "2",                              # 选择 Real 真实小程序后端
             "https://perf.company.internal",  # Base URL
             "tok_secret_987654",              # Token
@@ -882,10 +906,11 @@ def test_first_run_setup_wizard_persists_config_and_env_without_leaking_secrets(
     console = Console(record=True)
     run_initial_setup_wizard(console, cfg)
 
-    # 1) 重新从磁盘加载，验证 configured=True 且无需再初始化
+    # 1) 重新从磁盘加载，验证 configured=True、ai.provider=codex 且无需再初始化
     reloaded = load_config(cfg_file)
     assert reloaded.configured is True
     assert reloaded.needs_initial_setup is False
+    assert reloaded.ai.provider == "codex"
     assert reloaded.mode == "real"
     assert len(reloaded.git.repos) == 1
     assert reloaded.git.repos[0].name == "Demo.MES.App"
@@ -1275,6 +1300,451 @@ def test_build_seamaty_plan_draft_payload_hardcodes_draft_status() -> None:
     assert kpi_arr[0]["placeholder"] == "不得低于10%"
     assert len(other_arr) == 1 and other_arr[0]["IndexWeight"] == "10"
     assert len(veto_arr) == 1 and veto_arr[0]["IndexWeight"] == "100"
+
+
+# ============================================================
+# 10. Multi-Provider AI CLI (agy / Cursor / Codex) & Recovery
+# ============================================================
+
+
+def test_legacy_agy_config_migrates_cleanly_to_ai_config(tmp_path: Path) -> None:
+    """验证旧版 config.yaml 中顶层 `agy:` 配置自动兼容并映射到 `ai.agy`，且 `cfg.agy` 仍可用。"""
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "configured: true\n"
+        "mode: mock\n"
+        "agy:\n"
+        "  command: C:/custom/agy.exe\n"
+        "  model: gemini-pro\n"
+        "  timeout_seconds: 240\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_file)
+    assert cfg.ai.provider == "agy"
+    assert cfg.ai.agy.command == "C:/custom/agy.exe"
+    assert cfg.ai.agy.model == "gemini-pro"
+    assert cfg.ai.agy.timeout_seconds == 240
+    assert cfg.agy.model == "gemini-pro"
+
+
+def test_cursor_and_codex_command_builders_and_strict_schema(tmp_path: Path) -> None:
+    """验证 Cursor CLI 与 Codex CLI 的命令构造、stdin 透传以及 OpenAI strict schema 规整。"""
+    from src.ai_runner import (
+        CodexCliRunner,
+        CursorCliRunner,
+        extract_json_payload,
+        normalize_openai_strict_schema,
+        wrap_executable_command,
+    )
+    from src.config import CodexConfig, CursorConfig
+
+    # 1) Cursor CLI: 走 stdin 传长 prompt + -p --output-format json --model
+    cursor_runner = CursorCliRunner(CursorConfig(model="claude-4-sonnet"))
+    cmd, stdin_payload = cursor_runner._build_command("agent.cmd", "完整绩效提示词")
+    assert cmd[0] == "agent.cmd"
+    assert "-p" in cmd
+    assert "--output-format" in cmd and "json" in cmd
+    assert "--model" in cmd and "claude-4-sonnet" in cmd
+    assert stdin_payload == "完整绩效提示词"
+
+    # Cursor JSON envelope 错误与正常结果解析
+    cursor_ok = json.dumps(
+        {"type": "result", "subtype": "success", "is_error": False, "result": '{"month": "2026-12", "summary": "done"}'}
+    )
+    assert extract_json_payload(cursor_ok, expected_keys={"month"})["summary"] == "done"
+    cursor_err = json.dumps({"type": "result", "is_error": True, "result": "Not logged in. Please run agent login."})
+    with pytest.raises(ValueError, match="Not logged in"):
+        extract_json_payload(cursor_err, expected_keys={"month"})
+
+    # 2) Codex CLI: exec - --skip-git-repo-check --output-schema -o -m -c
+    schema_file = tmp_path / "plan.schema.json"
+    out_file = tmp_path / "codex_out.txt"
+    codex_runner = CodexCliRunner(CodexConfig(model="gpt-5.3-codex", reasoning_effort="medium"))
+    c_cmd, c_stdin = codex_runner._build_command(
+        "codex.cmd",
+        "下月目标提示词",
+        schema_file=schema_file,
+        output_file=out_file,
+    )
+    assert c_cmd[:3] == ["codex.cmd", "exec", "-"]
+    assert "--skip-git-repo-check" in c_cmd
+    assert "-m" in c_cmd and "gpt-5.3-codex" in c_cmd
+    assert "-c" in c_cmd and "model_reasoning_effort=medium" in c_cmd
+    assert "--output-schema" in c_cmd and str(schema_file) in c_cmd
+    assert "-o" in c_cmd and str(out_file) in c_cmd
+    assert c_stdin == "下月目标提示词"
+
+    # 3) OpenAI strict schema 规整：所有 object 均有 additionalProperties=False 且 required 覆盖所有 properties
+    strict_plan_schema = normalize_openai_strict_schema(PlanDraft.model_json_schema())
+    assert strict_plan_schema["additionalProperties"] is False
+    assert set(strict_plan_schema["required"]) == set(strict_plan_schema["properties"].keys())
+    for def_obj in strict_plan_schema.get("$defs", {}).values():
+        if def_obj.get("type") == "object" or "properties" in def_obj:
+            assert def_obj["additionalProperties"] is False
+            assert set(def_obj["required"]) == set(def_obj["properties"].keys())
+
+    # 4) Windows .ps1 脚本自动包装为 powershell -File 调用
+    wrapped_ps1 = wrap_executable_command(r"C:\nvm4w\nodejs\codex.ps1", ["exec", "-"])
+    if Path("C:/").exists():
+        assert wrapped_ps1[1:5] == ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+        assert wrapped_ps1[5].endswith("codex.ps1")
+
+
+def test_detect_cursor_distinguishes_desktop_ide_from_cursor_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 Cursor 探测绝不把桌面编辑器 `cursor` 当成 Cursor CLI，并给出清晰提示。"""
+    from src.ai_runner import detect_provider
+    from src.config import AiConfig
+
+    def fake_resolve(cmd_name: str, extra_dirs=None):
+        if cmd_name == "cursor":
+            return r"D:\Cursor\resources\app\bin\cursor.cmd"
+        return None
+
+    monkeypatch.setattr("src.ai_runner.resolve_command_executable", fake_resolve)
+    st = detect_provider("cursor", AiConfig())
+    assert st.installed is False
+    assert st.has_cursor_ide_only is True
+    assert "桌面端" in st.hint
+
+
+def test_execute_mode_precheck_and_interactive_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证运行前 CLI 缺失预检（非交互直接失败，交互可切换已装引擎）及执行期未登录自动恢复。"""
+    from rich.prompt import Confirm, Prompt
+    from src.ai_runner import AiRunnerError, ProviderStatus
+    from src.main import execute_mode
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("configured: true\nmode: mock\nai:\n  provider: cursor\n", encoding="utf-8")
+    cfg = load_config(cfg_file)
+    console = Console(record=True)
+
+    # 1) 非交互 CLI 模式：Cursor 未安装，应直接 Fail Fast 返回退出码 1（不进入业务流程）
+    monkeypatch.setattr(
+        "src.main.detect_provider",
+        lambda provider, _ai=None: ProviderStatus(provider, f"{provider} CLI", False, "", "未安装"),
+    )
+    rc_non_interactive = execute_mode(
+        cfg,
+        console,
+        mode="review",
+        month="2026-12",
+        dry_run=True,
+        interactive_recovery=False,
+    )
+    assert rc_non_interactive == 1
+
+    # 2) 交互模式：Cursor 未安装但 Codex 已安装 -> 选 [2] 一键切换为 Codex 并执行
+    monkeypatch.setattr(
+        "src.main.detect_provider",
+        lambda provider, _ai=None: ProviderStatus(
+            provider,
+            f"{provider} CLI",
+            provider == "codex",
+            r"C:\npm\codex.cmd" if provider == "codex" else "",
+            "已就绪" if provider == "codex" else "未安装",
+        ),
+    )
+    monkeypatch.setattr(
+        "src.main.detect_all_providers",
+        lambda _ai=None: [
+            ProviderStatus("agy", "agy CLI (Antigravity)", False, "", "未安装"),
+            ProviderStatus("cursor", "Cursor CLI (agent)", False, "", "未安装"),
+            ProviderStatus("codex", "Codex CLI (OpenAI)", True, r"C:\npm\codex.cmd", "已就绪"),
+        ],
+    )
+    monkeypatch.setattr(Prompt, "ask", classmethod(lambda cls, *a, **kw: "2"))
+
+    # 模拟第一次调用报未登录 -> 用户确认登录 -> 登录成功 -> 第二次调用成功
+    attempts = {"n": 0, "provider_seen": None}
+
+    def fake_review_flow(*args, **kwargs):
+        attempts["n"] += 1
+        attempts["provider_seen"] = kwargs.get("provider_override")
+        if attempts["n"] == 1:
+            raise AiRunnerError("Please run codex login", provider="codex", is_auth_error=True)
+        return None
+
+    login_called = {"count": 0}
+    monkeypatch.setattr("src.main.run_review_flow", fake_review_flow)
+    monkeypatch.setattr(Confirm, "ask", classmethod(lambda cls, *a, **kw: True))
+    monkeypatch.setattr(
+        "src.main.login_provider_interactive",
+        lambda _c, provider, _ai: (login_called.__setitem__("count", login_called["count"] + 1) or True),
+    )
+
+    rc_interactive = execute_mode(
+        cfg,
+        console,
+        mode="review",
+        month="2026-12",
+        dry_run=True,
+        interactive_recovery=True,
+    )
+    assert rc_interactive == 0
+    assert cfg.ai.provider == "codex"
+    assert attempts["provider_seen"] == "codex"
+    assert attempts["n"] == 2
+    assert login_called["count"] == 1
+
+
+# ============================================================
+# 11. Live Capture Diagnostics, PAC Guard & Quick Token Import
+# ============================================================
+
+
+def test_mitm_addon_diagnostics_tls_failure_and_target_auth_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 mitm_addon 记录连接数、TLS 握手失败诊断，并对目标域名带 token 的非 JSON 响应做兜底捕获。"""
+    from src.capture_importer import parse_jsonl_capture_file
+    from src.mitm_addon import PerfApiCaptureAddon
+
+    out_jsonl = tmp_path / "live.jsonl"
+    stats_json = tmp_path / "stats.json"
+    monkeypatch.setenv("PERF_CAPTURE_OUT", str(out_jsonl))
+    monkeypatch.setenv("PERF_CAPTURE_STATS", str(stats_json))
+    monkeypatch.setenv("PERF_CAPTURE_TARGET_HOST", "miniapi.seamaty.net")
+
+    addon = PerfApiCaptureAddon()
+    addon.http_connect(SimpleNamespace())
+    addon.tls_failed_client(
+        SimpleNamespace(
+            context=SimpleNamespace(
+                client=SimpleNamespace(sni="miniapi.seamaty.net"),
+                server=SimpleNamespace(address=("miniapi.seamaty.net", 443)),
+            )
+        )
+    )
+
+    # 命中目标域名且带 token，即使响应是空字符串也应捕获以便提取登录态
+    flow = SimpleNamespace(
+        request=SimpleNamespace(
+            pretty_url="https://miniapi.seamaty.net/Performance/Ping",
+            method="POST",
+            headers={"token": "tok_from_target_123"},
+            get_text=lambda strict=False: "",
+        ),
+        response=SimpleNamespace(
+            status_code=200,
+            headers={"content-type": "text/plain"},
+            get_text=lambda strict=False: "OK",
+        ),
+    )
+    addon.response(flow)
+
+    stats = json.loads(stats_json.read_text(encoding="utf-8"))
+    assert stats["connect_count"] == 1
+    assert stats["tls_failed_count"] == 1
+    assert "miniapi.seamaty.net" in stats["tls_failed_hosts"]
+    assert stats["captured_count"] == 1
+
+    records = parse_jsonl_capture_file(out_jsonl)
+    assert len(records) == 1
+    assert records[0].request_headers["token"] == "tok_from_target_123"
+
+
+def test_live_capture_empty_diagnosis_messages() -> None:
+    """验证 0 捕获时的 4 类精准诊断文案。"""
+    from src.live_capture import format_empty_capture_diagnosis
+
+    # 1) 代理被抢占
+    msg_hijacked = format_empty_capture_diagnosis(
+        {},
+        proxy_still_active=False,
+        proxy_issue="系统代理地址已变为 127.0.0.1:7890",
+        port=8899,
+        newly_installed_cert=False,
+    )
+    assert "系统代理被抢占" in msg_hijacked and "7890" in msg_hijacked
+
+    # 2) TLS 证书握手失败
+    msg_tls = format_empty_capture_diagnosis(
+        {"connect_count": 5, "response_count": 0, "tls_failed_count": 3, "tls_failed_hosts": ["miniapi.seamaty.net"]},
+        proxy_still_active=True,
+        proxy_issue="",
+        port=8899,
+        newly_installed_cert=True,
+    )
+    assert "证书握手失败 3 次" in msg_tls and "miniapi.seamaty.net" in msg_tls
+
+    # 3) 完全 0 连接
+    msg_zero = format_empty_capture_diagnosis(
+        {"connect_count": 0, "response_count": 0, "tls_failed_count": 0},
+        proxy_still_active=True,
+        proxy_issue="",
+        port=8899,
+        newly_installed_cert=False,
+    )
+    assert "收到 0 个连接" in msg_zero and "TUN" in msg_zero
+
+    # 4) 有响应但未命中业务接口
+    msg_filtered = format_empty_capture_diagnosis(
+        {"connect_count": 10, "response_count": 8, "tls_failed_count": 0, "seen_business_hosts": ["other.example.com"]},
+        proxy_still_active=True,
+        proxy_issue="",
+        port=8899,
+        newly_installed_cert=False,
+    )
+    assert "代理与证书均已生效" in msg_filtered and "other.example.com" in msg_filtered
+
+
+def test_capture_importer_quick_token_only_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证公司预置接口存在时，抓包导入提供一键仅提取登录态路径且不覆盖预置接口路径。"""
+    from rich.prompt import Prompt
+    from src.capture_importer import import_capture_interactive
+
+    for k in (
+        "PERF_API_BASE_URL",
+        "PERF_API_TOKEN",
+        "PERF_API_COOKIE",
+        "PERF_API_TOKEN_HEADER",
+        "PERF_API_TOKEN_PREFIX",
+        "PERF_API_EXTRA_HEADERS_JSON",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    example_src = Path(__file__).resolve().parent.parent / "config.example.yaml"
+    (tmp_path / "config.example.yaml").write_text(example_src.read_text(encoding="utf-8"), encoding="utf-8")
+    cfg = load_config(tmp_path / "config.yaml")
+
+    jsonl_file = tmp_path / "live_capture.jsonl"
+    jsonl_file.write_text(
+        json.dumps(
+            {
+                "method": "POST",
+                "url": "https://miniapi.seamaty.net/Performance/AchievementApplets/AchievementsAppletsMethod/SearchOwnAchievementsList",
+                "base_url": "https://miniapi.seamaty.net",
+                "path": "/Performance/AchievementApplets/AchievementsAppletsMethod/SearchOwnAchievementsList",
+                "query_params": {},
+                "request_headers": {"token": "colleague_live_tok_999", "IsAchWx": "true"},
+                "request_body": {},
+                "status_code": 200,
+                "response_content_type": "application/json",
+                "response_json": {"Code": 0, "Data": []},
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(Prompt, "ask", classmethod(lambda cls, *a, **kw: "1"))
+    console = Console(record=True)
+    spec_path = import_capture_interactive(console, cfg, capture_file=jsonl_file)
+    assert spec_path is not None and spec_path.is_file()
+
+    reloaded = load_config(tmp_path / "config.yaml")
+    assert reloaded.mode == "real"
+    assert reloaded.secrets.token == "colleague_live_tok_999"
+    assert "AddPerformancePlanning" in reloaded.api.endpoints.save_plan_draft.path
+
+
+def test_macos_network_service_order_and_proxy_guard_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 macOS networksetup 网卡解析、系统代理接管/校验/原样还原（含 PAC）及 macOS 诊断文案。"""
+    from src import live_capture as lc
+    from src.live_capture import (
+        MacOSSystemProxyGuard,
+        format_empty_capture_diagnosis,
+        parse_macos_network_service_order,
+    )
+
+    sample_order = (
+        "An asterisk (*) denotes that a network service is disabled.\n"
+        "(1) Wi-Fi\n"
+        "(Hardware Port: Wi-Fi, Device: en0)\n\n"
+        "(2) USB 10/100/1000 LAN\n"
+        "(Hardware Port: USB 10/100/1000 LAN, Device: en5)\n"
+    )
+    mapping = parse_macos_network_service_order(sample_order)
+    assert mapping == {"en0": "Wi-Fi", "en5": "USB 10/100/1000 LAN"}
+
+    # 模拟 macOS 状态机：初始 Wi-Fi 开启了 PAC 自动代理，HTTPS 代理关闭
+    state = {
+        "web_enabled": "No",
+        "web_server": "",
+        "web_port": "0",
+        "secure_enabled": "No",
+        "secure_server": "",
+        "secure_port": "0",
+        "auto_enabled": "Yes",
+        "auto_url": "http://127.0.0.1:7890/pac.js",
+    }
+
+    def fake_run_cmd_text(cmd: list[str], timeout: int = 10):
+        if cmd[:2] == ["route", "-n"]:
+            return 0, "   interface: en0\n", ""
+        if cmd[:2] == ["networksetup", "-listnetworkserviceorder"]:
+            return 0, sample_order, ""
+        if cmd[:2] == ["networksetup", "-listallnetworkservices"]:
+            return 0, "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n", ""
+        if cmd[:2] == ["networksetup", "-getinfo"]:
+            return 0, "IP address: 192.168.1.25\n", ""
+        if cmd[:2] == ["networksetup", "-getwebproxy"]:
+            return 0, f"Enabled: {state['web_enabled']}\nServer: {state['web_server']}\nPort: {state['web_port']}\n", ""
+        if cmd[:2] == ["networksetup", "-getsecurewebproxy"]:
+            return 0, f"Enabled: {state['secure_enabled']}\nServer: {state['secure_server']}\nPort: {state['secure_port']}\n", ""
+        if cmd[:2] == ["networksetup", "-getautoproxyurl"]:
+            return 0, f"URL: {state['auto_url']}\nEnabled: {state['auto_enabled']}\n", ""
+        if cmd[:2] == ["networksetup", "-setwebproxy"]:
+            state["web_server"], state["web_port"] = cmd[3], cmd[4]
+            return 0, "", ""
+        if cmd[:2] == ["networksetup", "-setsecurewebproxy"]:
+            state["secure_server"], state["secure_port"] = cmd[3], cmd[4]
+            return 0, "", ""
+        if cmd[:2] == ["networksetup", "-setwebproxystate"]:
+            state["web_enabled"] = "Yes" if cmd[3] == "on" else "No"
+            return 0, "", ""
+        if cmd[:2] == ["networksetup", "-setsecurewebproxystate"]:
+            state["secure_enabled"] = "Yes" if cmd[3] == "on" else "No"
+            return 0, "", ""
+        if cmd[:2] == ["networksetup", "-setautoproxystate"]:
+            state["auto_enabled"] = "Yes" if cmd[3] == "on" else "No"
+            return 0, "", ""
+        if cmd[:2] == ["networksetup", "-setautoproxyurl"]:
+            state["auto_url"] = cmd[3]
+            return 0, "", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(lc.sys, "platform", "darwin")
+    monkeypatch.setattr(lc, "_run_cmd_text", fake_run_cmd_text)
+
+    guard = MacOSSystemProxyGuard(8899)
+    with guard:
+        ok, issue = guard.verify_active()
+        assert ok is True and issue == ""
+        assert state["web_enabled"] == "Yes"
+        assert state["secure_enabled"] == "Yes"
+        assert state["secure_server"] == "127.0.0.1"
+        assert state["secure_port"] == "8899"
+        assert state["auto_enabled"] == "No"
+
+    # 退出上下文后应完整恢复为原状态（关闭 HTTP/HTTPS 代理，恢复 PAC）
+    assert state["web_enabled"] == "No"
+    assert state["secure_enabled"] == "No"
+    assert state["auto_enabled"] == "Yes"
+    assert state["auto_url"] == "http://127.0.0.1:7890/pac.js"
+
+    mac_diag = format_empty_capture_diagnosis(
+        {"connect_count": 2, "response_count": 0, "tls_failed_count": 1, "tls_failed_hosts": ["miniapi.seamaty.net"]},
+        proxy_still_active=True,
+        proxy_issue="",
+        port=8899,
+        newly_installed_cert=True,
+        platform_name="darwin",
+    )
+    assert "⌘+Q" in mac_diag and "钥匙串访问" in mac_diag
+
+
+
 
 
 

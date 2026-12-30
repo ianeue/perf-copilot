@@ -387,6 +387,60 @@ def import_capture_interactive(
         table.add_row(str(idx), req.method, str(req.status_code), display_path[:78], req.response_keys_preview)
     console.print(table)
 
+    # 若当前配置已预置公司真实接口路径，且抓包命中了同域名带鉴权头的请求，提供「一键仅更新我的登录态」快捷路径
+    configured_host = (urlparse(config.effective_api_base_url).hostname or "").strip().lower()
+    has_preconfigured_endpoints = (
+        config.api.endpoints.list_forms.path != "/api/perf/forms"
+        and bool(configured_host)
+    )
+    auth_candidates = [
+        r
+        for r in requests_list
+        if (urlparse(r.url).hostname or "").strip().lower() == configured_host
+        and (
+            "PERF_API_TOKEN" in extract_auth_from_headers(r.request_headers)
+            or "PERF_API_COOKIE" in extract_auth_from_headers(r.request_headers)
+        )
+    ]
+    if has_preconfigured_endpoints and auth_candidates:
+        console.print()
+        console.print("[bold green]检测到当前已预置公司小程序接口路径，且本次已抓到你的登录态：[/bold green]")
+        console.print("  [1] 一键仅提取并更新我的登录态（Token / Cookie）并切换为 REAL 模式（推荐，保留预置接口路径）")
+        console.print("  [2] 完整映射接口路径（手动挑选列表 / 详情 / 保存草稿接口）")
+        quick_choice = Prompt.ask("请选择导入方式", choices=["1", "2"], default="1")
+        if quick_choice == "1":
+            anchor_req = auth_candidates[-1]
+            env_updates = extract_auth_from_headers(anchor_req.request_headers)
+            env_updates["PERF_API_BASE_URL"] = anchor_req.base_url
+            update_env_file(config.env_file_path, env_updates)
+            reload_secrets(config)
+            config.api.base_url = anchor_req.base_url
+            config.mode = "real"
+            config.configured = True
+            save_config(config)
+
+            spec_path = config.output_dir_path / "captured_api_spec.json"
+            spec_path.parent.mkdir(parents=True, exist_ok=True)
+            spec_payload = {
+                "captured_at": datetime.now().isoformat(timespec="seconds"),
+                "source_file": str(capture_file),
+                "mode": "token_only",
+                "endpoints": {"auth_sample": sanitize_captured_request(anchor_req)},
+            }
+            spec_path.write_text(json.dumps(spec_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            console.print(
+                Panel(
+                    f"[bold green]✓ 已自动提取并保存你的小程序登录态！[/bold green]\n"
+                    f"• 后端地址：{anchor_req.base_url}\n"
+                    f"• 登录态（已写入 .env）：Token={mask_secret(config.secrets.token)} | Cookie={mask_secret(config.secrets.cookie)}\n"
+                    "• 模式已切换为：[bold green]REAL（真实接口）[/bold green]，预置接口路径保持不变。\n"
+                    "现在直接返回主菜单选 [1] / [2] / [3] 即可生成绩效！",
+                    title="登录态一键更新成功",
+                    border_style="green",
+                )
+            )
+            return spec_path
+
     def _pick(prompt_label: str, *, required: bool = False) -> CapturedRequest | None:
         while True:
             raw_idx = Prompt.ask(

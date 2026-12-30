@@ -1,6 +1,6 @@
 # perf-copilot
 
-纯手动触发的 Windows 本地绩效草稿生成工具。不做任何定时任务、不做后台常驻——想写绩效时双击 `点我生成绩效.bat` 或运行命令行即可，自动结合 **公司小程序考核表 + 本地多仓库 Git 提交记录 + 手动补充笔记（`notes.md`）**，通过本地 `agy cli` 生成结构化绩效草稿并保存至草稿箱。
+纯手动触发的 Windows 本地绩效草稿生成工具。不做任何定时任务、不做后台常驻——想写绩效时双击 `点我生成绩效.bat` 或运行命令行即可，自动结合 **公司小程序考核表 + 本地多仓库 Git 提交记录 + 手动补充笔记（`notes.md`）**，通过本地 AI CLI（支持 **agy / Cursor CLI / Codex CLI** 自由切换）生成结构化绩效草稿并保存至草稿箱。
 
 ## 核心特性
 
@@ -21,7 +21,7 @@
 ```text
 perf-copilot/
 ├── 点我生成绩效.bat          # Windows 一键双击启动入口（支持创建桌面快捷方式）
-├── config.yaml              # 仓库路径、Git作者过滤、agy调用模板、API端点配置
+├── config.yaml              # 仓库路径、Git作者过滤、AI CLI 引擎、API端点配置
 ├── notes.md                 # 手动补充池（非代码工作、下月重点方向，自动带入）
 ├── .env.example             # 敏感鉴权配置模板（复制为 .env 使用）
 ├── mock/                    # 抓包前的本地测试样本 JSON
@@ -34,7 +34,8 @@ perf-copilot/
 │   ├── capture_importer.py  # 抓包结果自动解析与登录态导入器（.jsonl / .har）
 │   ├── git_collector.py     # 多仓库 Git 提交记录提取器（本地单仓/多子仓/远程）
 │   ├── api_client.py        # 小程序后端 API 适配层（mock / real 切换 + 安全护栏）
-│   ├── agy_runner.py        # 本地 agy cli 调用与 JSON 解析校验器
+│   ├── ai_runner.py         # 多 AI CLI（agy / Cursor / Codex）调用、安装与登录引导
+│   ├── agy_runner.py        # agy CLI 兼容导出层
 │   ├── prompt_builder.py    # 当月自评 & 下月目标提示词模板与 Markdown 预览渲染
 │   └── main.py              # 交互式菜单 + CLI 参数入口
 ├── tests/                   # 单元测试与端到端冒烟测试
@@ -52,28 +53,27 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-确认本机 `git` 与 `agy` 已可用：
-
-```powershell
-git --version
-agy --help
-```
+确认本机 `git` 可用；AI CLI 支持以下任一即可（未安装时工具内支持一键下载安装与账号登录）：
+- **agy CLI**：`agy`
+- **Cursor CLI**：`cursor-agent` / `agent`（注意区别于桌面编辑器 `cursor` 命令；工具内支持一键执行 `irm 'https://cursor.com/install?win32=true' | iex`）
+- **Codex CLI**：`codex`（工具内支持一键执行 `npm install -g @openai/codex`）
 
 ### 2. 直接双击启动（首次运行自动引导交互配置与登录，无需手改文件）
 
 直接双击项目根目录的 **`点我生成绩效.bat`**（可右键发送到桌面建快捷方式）：
-- **第一次点击尚未配置时**：自动弹出「首次使用配置与登录向导」，按提示 3 步完成：
+- **第一次点击尚未配置时**：自动弹出「首次使用配置与登录向导」，按提示 4 步完成：
   1. 添加代码仓库（支持把本地文件夹直接拖入窗口，自动识别单仓/多子仓父目录；也支持添加 HTTPS/SSH 远程仓库并隐藏输入账号密码）。
   2. 自动探测仓库中的提交作者，按编号勾选属于你自己的作者身份（多人协作精准过滤）。
-  3. 选择小程序模式（先用 Mock 体验，或配置 Real 真实后端与 Token/Cookie 登录态）。
+  3. 自动扫描本机已安装的 AI CLI（`agy` / `Cursor CLI` / `Codex CLI`）并推荐选择；若所选引擎未安装，支持确认后一键下载安装并引导账号登录。
+  4. 选择小程序模式（先用 Mock 体验，或配置 Real 真实后端与 Token/Cookie 登录态）。
 - **配置完成后自动落盘**：非敏感配置保存到 `config.yaml`（标记 `configured: true`），账号密码/Token/Cookie 全部隔离保存到 `.env`，**后续每次双击直接进入主菜单生成绩效，无需再配置**。
-- 后续随时可在主菜单选 **`[4]`**（或运行 `python -m src.main --setup`）增删仓库、切换模式或更新登录态。
+- 后续随时可在主菜单选 **`[4]`**（或运行 `python -m src.main --setup`）增删仓库、切换 AI 引擎、测试连通性或更新登录态。
 
 交互式主菜单：
 - `[1]` 生成当月绩效自评草稿
 - `[2]` 生成下月绩效目标草稿
 - `[3]` 一次性生成「当月自评 + 下月目标」
-- `[4]` 交互式配置与登录管理（增删仓库 / 作者 / 登录 / Dry-Run / 月份）
+- `[4]` 交互式配置与登录管理（仓库 / 作者 / AI 引擎切换与安装 / 小程序登录 / Dry-Run / 月份）
 - `[5]` 查看各仓库提交作者列表（核对多人协作作者过滤）
 - `[6]` 一键内置抓包对接微信小程序接口（自动录制、自动恢复系统代理、自动提取登录态到 `.env`）
 
@@ -83,8 +83,9 @@ agy --help
 # 使用 mock 本地样本 + 仅本地预览（最安全的首次体验）
 .venv\Scripts\python.exe -m src.main --mode review --month 2026-12 --mock --dry-run
 
-# 生成下月目标草稿（基于 2026-12 模板生成 2027-01 目标）
-.venv\Scripts\python.exe -m src.main --mode plan --month 2026-12 --mock --dry-run
+# 临时指定使用 Codex CLI 或 Cursor CLI 生成下月目标草稿
+.venv\Scripts\python.exe -m src.main --mode plan --month 2026-12 --mock --dry-run --provider codex
+.venv\Scripts\python.exe -m src.main --mode plan --month 2026-12 --mock --dry-run --provider cursor
 
 # 一次性生成当月自评 + 下月目标（确认 y 后模拟保存草稿）
 .venv\Scripts\python.exe -m src.main --mode both --month 2026-12 --mock

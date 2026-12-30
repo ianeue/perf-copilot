@@ -19,8 +19,20 @@ from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
+from src.ai_runner import (
+    PROVIDER_ORDER,
+    detect_all_providers,
+    detect_provider,
+    get_provider_label,
+    get_provider_spec,
+    install_provider_interactive,
+    login_provider_interactive,
+    pick_recommended_provider,
+    test_provider_connection,
+)
 from src.api_client import UnsafeEndpointError, assert_safe_draft_endpoint
 from src.config import (
+    AiProvider,
     AppConfig,
     EndpointConfig,
     RepoConfig,
@@ -71,8 +83,17 @@ def _detect_global_git_identity() -> list[tuple[str, str]]:
 def print_config_overview(console: Console, config: AppConfig) -> None:
     """以脱敏方式打印当前所有配置与登录状态摘要。"""
     git_user, git_pass = config.get_git_credentials("GIT_HTTP_")
+    ai_status = detect_provider(config.ai.provider, config.ai)
+    ai_cfg = config.ai.get_provider_config(config.ai.provider)
+    ai_badge = (
+        f"[green]✓ 已就绪[/green]（{ai_status.executable}）"
+        if ai_status.installed
+        else f"[yellow]✗ 未安装[/yellow]（{ai_status.hint}）"
+    )
+    model_str = f" | 模型：{ai_cfg.model}" if ai_cfg.model.strip() else ""
     lines = [
         f"[bold]初始化状态[/bold]：{'[green]已完成[/green]' if config.configured else '[yellow]尚未初始化[/yellow]'}",
+        f"[bold]AI CLI 引擎[/bold]：{ai_status.label} {ai_badge}{model_str}",
         f"[bold]小程序模式[/bold]：{'[green]REAL（真实接口）[/green]' if config.mode == 'real' else '[yellow]MOCK（本地样本）[/yellow]'}",
         f"[bold]小程序地址[/bold]：{config.effective_api_base_url}",
         f"[bold]小程序登录态[/bold]：Token={mask_secret(config.secrets.token)} | Cookie={mask_secret(config.secrets.cookie)}",
@@ -466,6 +487,189 @@ def configure_api_and_login_interactive(console: Console, config: AppConfig) -> 
 # ============================================================
 
 
+def print_ai_providers_table(console: Console, config: AppConfig) -> list:
+    """实时扫描并以表格形式展示 3 个 AI CLI 引擎的本机安装状态。"""
+    statuses = detect_all_providers(config.ai)
+    table = Table(title="本机 AI CLI 引擎探测结果", box=box.ROUNDED, show_lines=False)
+    table.add_column("编号", justify="right", style="cyan", no_wrap=True)
+    table.add_column("AI 引擎", style="bold")
+    table.add_column("当前", justify="center", no_wrap=True)
+    table.add_column("环境状态", no_wrap=True)
+    table.add_column("可执行路径 / 说明")
+
+    for idx, st in enumerate(statuses, start=1):
+        cur_mark = "[bold green]★ 当前[/bold green]" if st.provider == config.ai.provider else "[dim]-[/dim]"
+        state_badge = "[green]✓ 已安装[/green]" if st.installed else "[yellow]✗ 未安装[/yellow]"
+        detail = st.executable if st.installed else f"[dim]{st.hint}[/dim]"
+        table.add_row(str(idx), st.label, cur_mark, state_badge, detail)
+
+    console.print(table)
+    return statuses
+
+
+def configure_ai_provider_interactive(
+    console: Console,
+    config: AppConfig,
+    *,
+    is_initial: bool = False,
+) -> AiProvider:
+    """交互式选择 AI CLI 引擎；若未检测到对应 CLI，引导一键下载安装与账号登录。"""
+    console.print()
+    console.print("[bold cyan]步骤：选择用于生成绩效的本地 AI CLI 引擎（支持 agy / Cursor / Codex）[/bold cyan]")
+
+    while True:
+        statuses = print_ai_providers_table(console, config)
+        recommended = pick_recommended_provider(config.ai)
+        default_idx = str(PROVIDER_ORDER.index(recommended) + 1)
+
+        console.print(
+            "[dim]提示：选中未安装的引擎可一键自动下载安装；所有引擎均使用各自的官方账号登录。[/dim]"
+        )
+        pick = Prompt.ask("请选择 AI 引擎编号", choices=["1", "2", "3"], default=default_idx)
+        chosen: AiProvider = PROVIDER_ORDER[int(pick) - 1]
+        status = statuses[int(pick) - 1]
+        spec = get_provider_spec(chosen)
+
+        if status.installed:
+            config.ai.provider = chosen
+            console.print(
+                f"[green]✓[/green] 已选择 AI 引擎：[bold]{spec.label}[/bold]（{status.executable}）"
+            )
+            if not is_initial:
+                if Confirm.ask(f"是否立即测试 {spec.label} 连通性（验证已登录可用）？", default=False):
+                    _run_connection_test_with_login_prompt(console, config, chosen)
+            return chosen
+
+        # 未安装该引擎
+        console.print(f"[yellow]⚠ 未检测到本地 {spec.label}（{status.hint}）[/yellow]")
+        if status.has_cursor_ide_only:
+            console.print(
+                "[dim]说明：你电脑上的 `cursor` 命令是桌面编辑器入口，绩效生成需要独立的 Cursor CLI (`agent`)。[/dim]"
+            )
+
+        if spec.install_mode == "manual":
+            install_provider_interactive(console, chosen, config.ai, prompt_login_after=True)
+            if Confirm.ask(f"仍要将默认引擎设为 {spec.label} 吗？（选 n 重新选择其他引擎）", default=False):
+                config.ai.provider = chosen
+                return chosen
+            continue
+
+        if Confirm.ask(f"是否立即为你下载并安装 {spec.label}？", default=True):
+            installed = install_provider_interactive(console, chosen, config.ai, prompt_login_after=True)
+            if installed:
+                config.ai.provider = chosen
+                console.print(f"[green]✓[/green] 已切换默认 AI 引擎为：[bold]{spec.label}[/bold]")
+                return chosen
+
+        if Confirm.ask(f"未完成安装，仍要保存为 {spec.label} 并稍后手动安装吗？（选 n 重新选择其他引擎）", default=False):
+            config.ai.provider = chosen
+            return chosen
+
+
+def _run_connection_test_with_login_prompt(
+    console: Console,
+    config: AppConfig,
+    provider: AiProvider,
+) -> bool:
+    """运行轻量连通性自检；若检测到未登录则当场引导账号登录并可重试。"""
+    label = get_provider_label(provider)
+    with console.status(f"[cyan]正在测试 {label} 连通性与登录状态...[/cyan]"):
+        ok, msg, is_auth = test_provider_connection(provider, config.ai)
+    if ok:
+        console.print(f"[bold green]✓ {msg}[/bold green]")
+        return True
+
+    console.print(Panel(msg, title=f"{label} 连通性测试未通过", border_style="yellow" if is_auth else "red"))
+    if is_auth and Confirm.ask(f"检测到尚未登录或授权已过期，是否立即执行 {label} 账号登录？", default=True):
+        if login_provider_interactive(console, provider, config.ai):
+            with console.status(f"[cyan]正在重新测试 {label} 连通性...[/cyan]"):
+                ok2, msg2, _ = test_provider_connection(provider, config.ai)
+            if ok2:
+                console.print(f"[bold green]✓ {msg2}[/bold green]")
+                return True
+            console.print(Panel(msg2, title="重试连通性测试仍未通过", border_style="red"))
+    return False
+
+
+def _configure_ai_provider_advanced(console: Console, config: AppConfig) -> None:
+    """调整当前 AI 引擎的高级参数（模型、超时、自定义命令路径、Schema 开关）。"""
+    provider = config.ai.provider
+    spec = get_provider_spec(provider)
+    p_cfg = config.ai.get_provider_config(provider)
+
+    console.print()
+    console.print(f"[bold cyan]{spec.label} 高级参数设置（直接回车保留当前值）[/bold cyan]")
+    new_cmd = Prompt.ask(
+        "可执行命令或完整路径（Cursor 留空表示自动探测 cursor-agent/agent）",
+        default=p_cfg.command,
+    ).strip()
+    new_model = Prompt.ask("指定模型名（留空使用 CLI 默认模型）", default=p_cfg.model).strip()
+    raw_timeout = Prompt.ask("单次调用超时秒数（10-900）", default=str(p_cfg.timeout_seconds)).strip()
+
+    p_cfg.command = new_cmd
+    p_cfg.model = new_model
+    if raw_timeout.isdigit():
+        t = int(raw_timeout)
+        if 10 <= t <= 900:
+            p_cfg.timeout_seconds = t
+        else:
+            console.print("[yellow]超时秒数超出 10-900 范围，已保留原值。[/yellow]")
+
+    if provider == "agy":
+        p_cfg.effort = Prompt.ask("推理强度 --effort（留空使用默认）", default=p_cfg.effort).strip()
+        p_cfg.use_json_schema = Confirm.ask("启用 --json-schema 严格输出约束？", default=p_cfg.use_json_schema)
+    elif provider == "codex":
+        p_cfg.reasoning_effort = Prompt.ask(
+            "推理强度 model_reasoning_effort（如 low/medium/high，留空默认）",
+            default=p_cfg.reasoning_effort,
+        ).strip()
+        p_cfg.use_output_schema = Confirm.ask(
+            "启用 --output-schema 严格结构化约束？（推荐）",
+            default=p_cfg.use_output_schema,
+        )
+
+    save_config(config)
+    console.print(f"[green]✓[/green] {spec.label} 高级参数已保存。")
+
+
+def run_ai_provider_menu(console: Console, config: AppConfig) -> AiProvider:
+    """AI CLI 引擎专属管理菜单：切换、一键安装、账号登录、连通性测试、高级参数。"""
+    while True:
+        console.print()
+        print_ai_providers_table(console, config)
+        cur_provider = config.ai.provider
+        cur_spec = get_provider_spec(cur_provider)
+        cur_cfg = config.ai.get_provider_config(cur_provider)
+        console.print(
+            f"[dim]当前生效：{cur_spec.label} | 命令：{cur_cfg.command or '(自动探测)'} "
+            f"| 模型：{cur_cfg.model or '(默认)'} | 超时：{cur_cfg.timeout_seconds}s[/dim]"
+        )
+        console.print()
+        console.print("  [1] 切换 AI CLI 引擎（agy / Cursor / Codex，未安装可一键下载）")
+        console.print(f"  [2] 下载 / 安装当前引擎 CLI（{cur_spec.short_name}）")
+        console.print(f"  [3] 登录当前引擎账号（{cur_spec.login_display_cmd}）")
+        console.print(f"  [4] 测试当前引擎连通性（验证已安装且已登录）")
+        console.print(f"  [5] 当前引擎高级设置（模型 / 超时 / 自定义路径 / Schema）")
+        console.print("  [0] 返回上一级")
+
+        sub = Prompt.ask("请选择", choices=["1", "2", "3", "4", "5", "0"], default="0")
+        if sub == "0":
+            return config.ai.provider
+        if sub == "1":
+            configure_ai_provider_interactive(console, config, is_initial=False)
+            config.configured = True
+            save_config(config)
+            console.print("[green]✓[/green] AI 引擎配置已保存。")
+        elif sub == "2":
+            install_provider_interactive(console, config.ai.provider, config.ai, prompt_login_after=True)
+        elif sub == "3":
+            login_provider_interactive(console, config.ai.provider, config.ai)
+        elif sub == "4":
+            _run_connection_test_with_login_prompt(console, config, config.ai.provider)
+        elif sub == "5":
+            _configure_ai_provider_advanced(console, config)
+
+
 def run_initial_setup_wizard(console: Console, config: AppConfig) -> AppConfig:
     """运行完整的首次交互式配置与登录向导，完成后自动持久化保存。"""
     console.print()
@@ -473,9 +677,9 @@ def run_initial_setup_wizard(console: Console, config: AppConfig) -> AppConfig:
         Panel(
             "欢迎使用 [bold]perf-copilot[/bold]！\n"
             "检测到这是你第一次运行（尚未完成初始化配置）。\n"
-            "接下来只需 3 步交互引导，配置好后会自动保存，[bold green]以后每次双击直接生成绩效，无需重复配置[/bold green]。\n"
-            "[dim]• 仓库路径/作者过滤保存在 config.yaml\n"
-            "• 账号密码/Token/Cookie 全部隔离保存在 .env（已加入 .gitignore）[/dim]",
+            "接下来只需 4 步交互引导，配置好后会自动保存，[bold green]以后每次双击直接生成绩效，无需重复配置[/bold green]。\n"
+            "[dim]• 仓库路径 / 作者过滤 / AI CLI 引擎保存在 config.yaml\n"
+            "• 账号密码 / Token / Cookie 全部隔离保存在 .env（已加入 .gitignore）[/dim]",
             title="[bold cyan]首次使用 · 交互式配置与登录向导[/bold cyan]",
             border_style="cyan",
         )
@@ -483,6 +687,7 @@ def run_initial_setup_wizard(console: Console, config: AppConfig) -> AppConfig:
 
     configure_repos_interactive(console, config, is_initial=True)
     configure_authors_interactive(console, config)
+    configure_ai_provider_interactive(console, config, is_initial=True)
     configure_api_and_login_interactive(console, config)
 
     config.configured = True
@@ -496,7 +701,7 @@ def run_initial_setup_wizard(console: Console, config: AppConfig) -> AppConfig:
             f"[bold green]✓ 初始化配置已全部保存！[/bold green]\n"
             f"• 配置文件：{config.config_path}\n"
             f"• 凭证文件：{config.env_file_path}（若配置了密码/Token）\n"
-            "后续如需修改仓库或更新登录态，随时在主菜单选 [bold][4][/bold] 即可。",
+            "后续如需修改仓库、切换 AI 引擎或更新登录态，随时在主菜单选 [bold][4][/bold] 即可。",
             border_style="green",
         )
     )
@@ -513,6 +718,8 @@ def run_settings_menu(
 ) -> tuple[str, bool, str]:
     """日常配置与登录管理菜单（修改后立即持久化，下次生效）。"""
     while True:
+        ai_status = detect_provider(config.ai.provider, config.ai)
+        ai_state = "已就绪" if ai_status.installed else "未安装"
         console.print()
         console.print("[bold cyan]配置与登录管理（所有更改自动保存）[/bold cyan]")
         console.print("  [1] 查看当前配置与登录状态（脱敏）")
@@ -520,12 +727,19 @@ def run_settings_menu(
         console.print("  [3] 自动探测 / 修改我的 Git 作者身份")
         console.print("  [4] 配置 / 更新 Git HTTPS 登录账号密码")
         console.print("  [5] 配置 / 更新小程序模式与登录 Token/Cookie")
-        console.print(f"  [6] 切换 Dry-Run 开关（当前：{'开启' if dry_run else '关闭'}）")
-        console.print(f"  [7] 修改当前考核月份（当前：{month}）")
-        console.print("  [8] 重新运行完整初始化向导")
+        console.print(
+            f"  [6] 配置 / 切换 AI CLI 引擎（当前：{ai_status.label} · {ai_state}）"
+        )
+        console.print(f"  [7] 切换 Dry-Run 开关（当前：{'开启' if dry_run else '关闭'}）")
+        console.print(f"  [8] 修改当前考核月份（当前：{month}）")
+        console.print("  [9] 重新运行完整初始化向导")
         console.print("  [0] 返回主菜单")
 
-        sub = Prompt.ask("请选择", choices=["1", "2", "3", "4", "5", "6", "7", "8", "0"], default="0")
+        sub = Prompt.ask(
+            "请选择",
+            choices=["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+            default="0",
+        )
         if sub == "0":
             return month, dry_run, api_mode
         if sub == "1":
@@ -549,15 +763,17 @@ def run_settings_menu(
             api_mode = config.mode
             console.print("[green]✓[/green] 小程序配置与登录态已保存。")
         elif sub == "6":
+            run_ai_provider_menu(console, config)
+        elif sub == "7":
             dry_run = not dry_run
             console.print(f"[green]✓[/green] Dry-Run 已{'开启' if dry_run else '关闭'}。")
-        elif sub == "7":
+        elif sub == "8":
             raw_m = Prompt.ask("请输入考核月份（格式 YYYY-MM）", default=month)
             try:
                 month = validate_month_str(raw_m)
                 console.print(f"[green]✓[/green] 当前考核月份已更新为：{month}")
             except ValueError as exc:
                 console.print(f"[red]{exc}[/red]")
-        elif sub == "8":
+        elif sub == "9":
             run_initial_setup_wizard(console, config)
             api_mode = config.mode

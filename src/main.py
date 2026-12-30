@@ -22,10 +22,20 @@ from typing import Literal
 from rich import box
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
-from src.agy_runner import AgyRunner, AgyRunnerError
+from src.ai_runner import (
+    AiRunnerError,
+    BaseCliRunner,
+    create_ai_runner,
+    detect_all_providers,
+    detect_provider,
+    get_provider_label,
+    get_provider_spec,
+    install_provider_interactive,
+    login_provider_interactive,
+)
 from src.api_client import (
     ApiClientError,
     PerfApiClient,
@@ -36,6 +46,7 @@ from src.api_client import (
 )
 from src.capture_importer import import_capture_interactive
 from src.config import (
+    AiProvider,
     AppConfig,
     get_current_month,
     get_next_month,
@@ -54,6 +65,7 @@ from src.prompt_builder import (
 )
 from src.setup_wizard import (
     configure_api_and_login_interactive,
+    run_ai_provider_menu,
     run_initial_setup_wizard,
     run_settings_menu,
 )
@@ -289,7 +301,9 @@ def run_review_flow(
     *,
     month: str,
     dry_run: bool,
-    agy_runner: AgyRunner | None = None,
+    agy_runner: BaseCliRunner | None = None,
+    ai_runner: BaseCliRunner | None = None,
+    provider_override: AiProvider | None = None,
 ) -> ReviewDraft:
     """执行「当月绩效自评草稿」完整生成流程。"""
     console.rule(f"[bold cyan]开始生成 {month} 当月绩效自评草稿[/bold cyan]")
@@ -319,11 +333,20 @@ def run_review_flow(
         notes_text=notes_text,
         history_examples=history_examples,
     )
-    runner = agy_runner or AgyRunner(config.agy, log_dir=config.output_dir_path / month / "logs")
+    runner = (
+        ai_runner
+        or agy_runner
+        or create_ai_runner(
+            config.ai,
+            provider_override=provider_override,
+            log_dir=config.output_dir_path / month / "logs",
+        )
+    )
+    provider_label = get_provider_label(runner.provider)
 
-    with console.status("[cyan]正在调用本地 agy CLI 生成当月自评草稿（可能需要数十秒）...[/cyan]"):
+    with console.status(f"[cyan]正在调用本地 {provider_label} 生成当月自评草稿（可能需要数十秒）...[/cyan]"):
         draft = runner.generate_structured(prompt, ReviewDraft)
-    console.print("[green]✓[/green] agy CLI 生成成功并通过 JSON 结构校验")
+    console.print(f"[green]✓[/green] {provider_label} 生成成功并通过 JSON 结构校验")
 
     preview_md = render_review_preview_md(draft=draft, form=form, git_result=git_result)
     json_path, kind_preview_path, latest_preview_path = _save_local_artifacts(
@@ -368,7 +391,9 @@ def run_plan_flow(
     base_month: str,
     dry_run: bool,
     current_review: ReviewDraft | None = None,
-    agy_runner: AgyRunner | None = None,
+    agy_runner: BaseCliRunner | None = None,
+    ai_runner: BaseCliRunner | None = None,
+    provider_override: AiProvider | None = None,
 ) -> PlanDraft:
     """执行「下月绩效目标草稿」完整生成流程。
 
@@ -406,11 +431,20 @@ def run_plan_flow(
         current_review=current_review,
         history_examples=history_examples,
     )
-    runner = agy_runner or AgyRunner(config.agy, log_dir=config.output_dir_path / target_month / "logs")
+    runner = (
+        ai_runner
+        or agy_runner
+        or create_ai_runner(
+            config.ai,
+            provider_override=provider_override,
+            log_dir=config.output_dir_path / target_month / "logs",
+        )
+    )
+    provider_label = get_provider_label(runner.provider)
 
-    with console.status("[cyan]正在调用本地 agy CLI 生成下月目标草稿（可能需要数十秒）...[/cyan]"):
+    with console.status(f"[cyan]正在调用本地 {provider_label} 生成下月目标草稿（可能需要数十秒）...[/cyan]"):
         draft = runner.generate_structured(prompt, PlanDraft)
-    console.print("[green]✓[/green] agy CLI 生成成功并通过权重总和(=100)与 JSON 结构校验")
+    console.print(f"[green]✓[/green] {provider_label} 生成成功并通过权重总和(=100)与 JSON 结构校验")
 
     preview_md = render_plan_preview_md(draft=draft, template_form=template_form, git_result=git_result)
     json_path, kind_preview_path, latest_preview_path = _save_local_artifacts(
@@ -464,6 +498,69 @@ def run_plan_flow(
     return draft
 
 
+def _ensure_ai_provider_ready_interactive(
+    console: Console,
+    config: AppConfig,
+    provider: AiProvider,
+) -> AiProvider | None:
+    """交互模式运行前快速预检：若当前 AI CLI 缺失，当场提供一键安装或切换已装引擎。"""
+    current: AiProvider = provider
+    while True:
+        status = detect_provider(current, config.ai)
+        if status.installed:
+            return current
+
+        spec = get_provider_spec(current)
+        installed_others = [
+            st for st in detect_all_providers(config.ai) if st.installed and st.provider != current
+        ]
+        console.print(
+            Panel(
+                f"当前选定的 AI 引擎 [bold yellow]{spec.label}[/bold yellow] 尚未安装或不在 PATH 中。\n"
+                f"原因：{status.hint}",
+                title="AI CLI 环境预检未通过",
+                border_style="yellow",
+            )
+        )
+        choices = ["1", "0"]
+        if spec.install_mode == "manual":
+            console.print(f"  [1] 查看 {spec.short_name} 安装指引")
+        else:
+            console.print(f"  [1] 立即一键下载安装 {spec.label}")
+
+        switch_map: dict[str, AiProvider] = {}
+        next_num = 2
+        for other in installed_others:
+            key = str(next_num)
+            switch_map[key] = other.provider
+            choices.append(key)
+            console.print(
+                f"  [{key}] 切换为本机已安装的 [bold green]{other.label}[/bold green]（并保存为默认）"
+            )
+            next_num += 1
+
+        menu_key = str(next_num)
+        choices.append(menu_key)
+        console.print(f"  [{menu_key}] 打开 AI 引擎配置菜单")
+        console.print("  [0] 返回主菜单")
+
+        default_choice = "2" if "2" in switch_map else "1"
+        pick = Prompt.ask("请选择处理方式", choices=choices, default=default_choice)
+        if pick == "0":
+            return None
+        if pick == "1":
+            if install_provider_interactive(console, current, config.ai, prompt_login_after=True):
+                return current
+        elif pick in switch_map:
+            current = switch_map[pick]
+            config.ai.provider = current
+            save_config(config)
+            console.print(f"[green]✓[/green] 已切换并保存默认 AI 引擎为：{get_provider_label(current)}")
+            return current
+        elif pick == menu_key:
+            current = run_ai_provider_menu(console, config)
+
+
 def execute_mode(
     config: AppConfig,
     console: Console,
@@ -472,37 +569,99 @@ def execute_mode(
     month: str,
     dry_run: bool,
     api_mode_override: str | None = None,
+    provider_override: AiProvider | None = None,
+    interactive_recovery: bool = False,
 ) -> int:
     """按指定模式执行任务并返回退出码。"""
-    api_client = create_api_client(config, force_mode=api_mode_override)
-    try:
-        if mode == "review":
-            run_review_flow(config, api_client, console, month=month, dry_run=dry_run)
-        elif mode == "plan":
-            run_plan_flow(config, api_client, console, base_month=month, dry_run=dry_run)
-        elif mode == "both":
-            review_draft = run_review_flow(config, api_client, console, month=month, dry_run=dry_run)
-            console.print()
-            run_plan_flow(
-                config,
-                api_client,
-                console,
-                base_month=month,
-                dry_run=dry_run,
-                current_review=review_draft,
+    active_provider: AiProvider = provider_override or config.ai.provider
+
+    # 运行前提前预检 AI CLI 是否已安装（Fail Fast，避免先扫完 Git 才报错）
+    if interactive_recovery:
+        resolved_provider = _ensure_ai_provider_ready_interactive(console, config, active_provider)
+        if resolved_provider is None:
+            console.print("[dim]已取消本次生成。[/dim]")
+            return 0
+        active_provider = resolved_provider
+    else:
+        st = detect_provider(active_provider, config.ai)
+        if not st.installed:
+            spec = get_provider_spec(active_provider)
+            console.print(
+                Panel(
+                    f"未检测到本地 {spec.label}（{st.hint}）。\n\n"
+                    f"• 修复方式 1：执行安装命令 `{spec.install_display_cmd}`\n"
+                    "• 修复方式 2：运行 `python -m src.main --setup` 交互式切换或一键安装\n"
+                    "• 修复方式 3：使用 `--provider agy|cursor|codex` 指定其他已安装的引擎",
+                    title="AI CLI 未就绪",
+                    border_style="red",
+                )
             )
-        else:
-            raise ValueError(f"不支持的模式: {mode}")
-        return 0
-    except UnsafeEndpointError as exc:
-        console.print(Panel(str(exc), title="安全红线拦截", border_style="bold red"))
-        return 2
-    except (ApiClientError, AgyRunnerError, ValueError, FileNotFoundError) as exc:
-        console.print(Panel(str(exc), title="执行失败", border_style="red"))
-        return 1
-    except KeyboardInterrupt:
-        console.print("\n[yellow]已由用户中断操作。[/yellow]")
-        return 130
+            return 1
+
+    api_client = create_api_client(config, force_mode=api_mode_override)
+    auth_recovered_once = False
+
+    while True:
+        try:
+            if mode == "review":
+                run_review_flow(
+                    config,
+                    api_client,
+                    console,
+                    month=month,
+                    dry_run=dry_run,
+                    provider_override=active_provider,
+                )
+            elif mode == "plan":
+                run_plan_flow(
+                    config,
+                    api_client,
+                    console,
+                    base_month=month,
+                    dry_run=dry_run,
+                    provider_override=active_provider,
+                )
+            elif mode == "both":
+                review_draft = run_review_flow(
+                    config,
+                    api_client,
+                    console,
+                    month=month,
+                    dry_run=dry_run,
+                    provider_override=active_provider,
+                )
+                console.print()
+                run_plan_flow(
+                    config,
+                    api_client,
+                    console,
+                    base_month=month,
+                    dry_run=dry_run,
+                    current_review=review_draft,
+                    provider_override=active_provider,
+                )
+            else:
+                raise ValueError(f"不支持的模式: {mode}")
+            return 0
+        except UnsafeEndpointError as exc:
+            console.print(Panel(str(exc), title="安全红线拦截", border_style="bold red"))
+            return 2
+        except AiRunnerError as exc:
+            if interactive_recovery and exc.is_auth_error and not auth_recovered_once:
+                label = get_provider_label(exc.provider)
+                console.print(Panel(str(exc), title=f"{label} 需要登录", border_style="yellow"))
+                if Confirm.ask(f"是否立即启动 {label} 账号登录并重新执行本次生成？", default=True):
+                    auth_recovered_once = True
+                    if login_provider_interactive(console, exc.provider, config.ai):
+                        continue
+            console.print(Panel(str(exc), title="执行失败", border_style="red"))
+            return 1
+        except (ApiClientError, ValueError, FileNotFoundError) as exc:
+            console.print(Panel(str(exc), title="执行失败", border_style="red"))
+            return 1
+        except KeyboardInterrupt:
+            console.print("\n[yellow]已由用户中断操作。[/yellow]")
+            return 130
 
 
 # ============================================================
@@ -518,6 +677,7 @@ def run_interactive_menu(
     initial_dry_run: bool,
     initial_api_mode: str,
     api_mode_forced: bool = False,
+    provider_override: AiProvider | None = None,
 ) -> int:
     month = initial_month
     dry_run = initial_dry_run
@@ -547,10 +707,18 @@ def run_interactive_menu(
         notes_exists = config.notes_file_path.is_file()
         mode_badge = "[bold yellow]MOCK（本地样本）[/bold yellow]" if api_mode == "mock" else "[bold green]REAL（真实接口）[/bold green]"
         dry_badge = "[bold blue]开启（仅生成本地预览）[/bold blue]" if dry_run else "[bold white]关闭（确认 y 后保存草稿）[/bold white]"
+        active_provider: AiProvider = provider_override or config.ai.provider
+        ai_status = detect_provider(active_provider, config.ai)
+        ai_badge = (
+            f"[bold green]{ai_status.label}（已就绪）[/bold green]"
+            if ai_status.installed
+            else f"[bold yellow]{ai_status.label}（未安装）[/bold yellow]"
+        )
 
         status_text = (
             f"当前考核月份：[bold cyan]{month}[/bold cyan]（下月目标对应：[bold magenta]{next_month}[/bold magenta]）\n"
             f"API 连接模式：{mode_badge}  |  Dry-Run：{dry_badge}\n"
+            f"AI CLI 引擎：{ai_badge}\n"
             f"已配置仓库数：[bold]{len(config.git.repos)}[/bold] 个  |  "
             f"作者过滤：[bold]{', '.join(config.git.authors) if config.git.authors else '自动'}[/bold]  |  "
             f"补充备注：{'[green]已就绪[/green]' if notes_exists else '[dim]未创建[/dim]'}\n"
@@ -562,7 +730,7 @@ def run_interactive_menu(
         console.print("  [bold cyan][1][/bold cyan] 生成当月绩效自评草稿")
         console.print("  [bold magenta][2][/bold magenta] 生成下月绩效目标草稿")
         console.print("  [bold green][3][/bold green] 一次性生成「当月自评 + 下月目标」")
-        console.print("  [dim][4] 交互式配置与登录管理（增删仓库 / 作者 / 登录 / Dry-Run / 月份）[/dim]")
+        console.print("  [dim][4] 交互式配置与登录管理（仓库 / 作者 / AI 引擎 / 小程序登录 / 月份）[/dim]")
         console.print("  [dim][5] 查看各仓库提交作者列表（核对多人协作作者过滤）[/dim]")
         console.print("  [bold yellow][6][/bold yellow] [yellow]一键内置抓包对接微信小程序接口（自动录制并导入）[/yellow]")
         console.print("  [dim][0] 退出[/dim]")
@@ -573,11 +741,38 @@ def run_interactive_menu(
             console.print("[dim]已退出 perf-copilot，再见。[/dim]")
             return 0
         if choice == "1":
-            execute_mode(config, console, mode="review", month=month, dry_run=dry_run, api_mode_override=api_mode)
+            execute_mode(
+                config,
+                console,
+                mode="review",
+                month=month,
+                dry_run=dry_run,
+                api_mode_override=api_mode,
+                provider_override=provider_override,
+                interactive_recovery=True,
+            )
         elif choice == "2":
-            execute_mode(config, console, mode="plan", month=month, dry_run=dry_run, api_mode_override=api_mode)
+            execute_mode(
+                config,
+                console,
+                mode="plan",
+                month=month,
+                dry_run=dry_run,
+                api_mode_override=api_mode,
+                provider_override=provider_override,
+                interactive_recovery=True,
+            )
         elif choice == "3":
-            execute_mode(config, console, mode="both", month=month, dry_run=dry_run, api_mode_override=api_mode)
+            execute_mode(
+                config,
+                console,
+                mode="both",
+                month=month,
+                dry_run=dry_run,
+                api_mode_override=api_mode,
+                provider_override=provider_override,
+                interactive_recovery=True,
+            )
         elif choice == "5":
             with console.status(f"[cyan]正在扫描各仓库 {month} 提交作者列表...[/cyan]"):
                 author_reports = GitCollector(config).list_authors(month=month)
@@ -640,6 +835,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--real",
         action="store_true",
         help="强制使用真实小程序后端 API 模式（覆盖 config.yaml）",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=["agy", "cursor", "codex"],
+        default=None,
+        help="临时指定本次使用的 AI CLI 引擎（agy | cursor | codex，覆盖 config.yaml）",
     )
     parser.add_argument(
         "--config",
@@ -721,6 +922,7 @@ def main(argv: list[str] | None = None) -> int:
             initial_dry_run=args.dry_run,
             initial_api_mode=api_mode,
             api_mode_forced=api_mode_forced,
+            provider_override=args.provider,
         )
 
     return execute_mode(
@@ -730,6 +932,8 @@ def main(argv: list[str] | None = None) -> int:
         month=month,
         dry_run=args.dry_run,
         api_mode_override=api_mode,
+        provider_override=args.provider,
+        interactive_recovery=False,
     )
 
 

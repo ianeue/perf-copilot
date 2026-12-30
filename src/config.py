@@ -129,6 +129,9 @@ class NotesConfig(BaseModel):
     path: str = "notes.md"
 
 
+AiProvider = Literal["agy", "cursor", "codex"]
+
+
 class AgyConfig(BaseModel):
     """本地 agy CLI 调用配置。"""
 
@@ -147,6 +150,60 @@ class AgyConfig(BaseModel):
     use_json_schema: bool = True
     timeout_seconds: int = Field(default=180, ge=10, le=900)
     max_retries: int = Field(default=2, ge=0, le=5)
+
+
+class CursorConfig(BaseModel):
+    """本地 Cursor CLI (cursor-agent / agent) 调用配置。"""
+
+    # 留空时自动探测 cursor-agent / agent（绝不误用桌面端编辑器命令 cursor）
+    command: str = ""
+    args_template: list[str] = Field(
+        default_factory=lambda: [
+            "-p",
+            "--output-format",
+            "json",
+        ]
+    )
+    model: str = ""
+    timeout_seconds: int = Field(default=180, ge=10, le=900)
+    max_retries: int = Field(default=2, ge=0, le=5)
+
+
+class CodexConfig(BaseModel):
+    """本地 OpenAI Codex CLI (codex exec) 调用配置。"""
+
+    command: str = "codex"
+    args_template: list[str] = Field(
+        default_factory=lambda: [
+            "exec",
+            "-",
+            "--skip-git-repo-check",
+        ]
+    )
+    model: str = ""
+    reasoning_effort: str = ""
+    use_output_schema: bool = True
+    timeout_seconds: int = Field(default=180, ge=10, le=900)
+    max_retries: int = Field(default=2, ge=0, le=5)
+
+
+class AiConfig(BaseModel):
+    """多 AI CLI 引擎统一配置（支持 agy / cursor / codex 自由切换）。"""
+
+    provider: AiProvider = "agy"
+    agy: AgyConfig = Field(default_factory=AgyConfig)
+    cursor: CursorConfig = Field(default_factory=CursorConfig)
+    codex: CodexConfig = Field(default_factory=CodexConfig)
+
+    def get_provider_config(self, provider: AiProvider | None = None) -> AgyConfig | CursorConfig | CodexConfig:
+        target = provider or self.provider
+        if target == "agy":
+            return self.agy
+        if target == "cursor":
+            return self.cursor
+        if target == "codex":
+            return self.codex
+        raise ValueError(f"不支持的 AI CLI 引擎: {target!r}")
 
 
 class EndpointConfig(BaseModel):
@@ -248,7 +305,7 @@ class AppConfig(BaseModel):
     mode: Literal["mock", "real"] = "mock"
     git: GitConfig = Field(default_factory=GitConfig)
     notes: NotesConfig = Field(default_factory=NotesConfig)
-    agy: AgyConfig = Field(default_factory=AgyConfig)
+    ai: AiConfig = Field(default_factory=AiConfig)
     api: ApiConfig = Field(default_factory=ApiConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
 
@@ -256,6 +313,36 @@ class AppConfig(BaseModel):
     base_dir: Path = Field(default_factory=lambda: Path.cwd(), exclude=True)
     config_path: Path = Field(default_factory=lambda: Path.cwd() / "config.yaml", exclude=True)
     secrets: ApiSecrets = Field(default_factory=ApiSecrets, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_agy_section(cls, data: object) -> object:
+        """向后兼容旧版顶层 `agy:` 配置，自动合入 `ai.agy`。"""
+        if not isinstance(data, dict):
+            return data
+        if "agy" not in data:
+            return data
+        copied = dict(data)
+        legacy_agy = copied.pop("agy")
+        if isinstance(legacy_agy, dict):
+            ai_raw = copied.get("ai")
+            if not isinstance(ai_raw, dict):
+                copied["ai"] = {"provider": "agy", "agy": legacy_agy}
+            else:
+                ai_copy = dict(ai_raw)
+                if "agy" not in ai_copy:
+                    ai_copy["agy"] = legacy_agy
+                copied["ai"] = ai_copy
+        return copied
+
+    @property
+    def agy(self) -> AgyConfig:
+        """向后兼容快捷属性，等价于 `config.ai.agy`。"""
+        return self.ai.agy
+
+    @agy.setter
+    def agy(self, value: AgyConfig) -> None:
+        self.ai.agy = value
 
     @property
     def env_file_path(self) -> Path:

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "perf-copilot"
 version = "0.1.0"
-description = "手动触发的本地绩效草稿生成工具（基于 Git 提交记录与本地 agy CLI）"
+description = "手动触发的本地绩效草稿生成工具（基于 Git 提交记录与本地 AI CLI：agy / Cursor / Codex）"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
