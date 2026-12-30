@@ -87,6 +87,40 @@ def test_load_project_config_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert headers["X-Tenant"] == "t1"
 
 
+def test_config_example_preconfigures_company_endpoints_and_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同事拉取仓库后，仅在 .env 填自己的 PERF_API_TOKEN 即可复用所有预置接口路径与公共头。"""
+    for key in (
+        "PERF_API_BASE_URL",
+        "PERF_API_TOKEN",
+        "PERF_API_TOKEN_HEADER",
+        "PERF_API_TOKEN_PREFIX",
+        "PERF_API_COOKIE",
+        "PERF_API_EXTRA_HEADERS_JSON",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    example_src = Path(__file__).resolve().parent.parent / "config.example.yaml"
+    (tmp_path / "config.example.yaml").write_text(example_src.read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / ".env").write_text("PERF_API_TOKEN=colleague_tok_xyz\n", encoding="utf-8")
+
+    # 首次运行时自动从 config.example.yaml 初始化 config.yaml
+    cfg = load_config(tmp_path / "config.yaml")
+    assert cfg.effective_api_base_url == "https://miniapi.seamaty.net"
+    assert cfg.api.endpoints.list_forms.method == "POST"
+    assert "SearchOwnAchievementsList" in cfg.api.endpoints.list_forms.path
+    assert "SeeAchDetails?achid={form_id}" in cfg.api.endpoints.get_form_detail.path
+    assert "AddPerformancePlanning" in cfg.api.endpoints.save_plan_draft.path
+
+    headers = cfg.secrets.build_headers()
+    assert headers["token"] == "colleague_tok_xyz"
+    assert "Authorization" not in headers
+    assert headers["IsAchWx"] == "true"
+    assert headers["xweb_xhr"] == "1"
+    assert "servicewechat.com" in headers["Referer"]
+
+
 # ============================================================
 # 2. Git Collector (Chinese UTF-8 commits & filenames)
 # ============================================================

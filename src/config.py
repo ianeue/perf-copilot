@@ -185,6 +185,9 @@ class ApiConfig(BaseModel):
     timeout_seconds: int = Field(default=20, ge=3, le=120)
     verify_ssl: bool = True
     mock_dir: str = "mock"
+    token_header: str = ""
+    token_prefix: str | None = None
+    default_headers: dict[str, str] = Field(default_factory=dict)
     endpoints: ApiEndpointsConfig = Field(default_factory=ApiEndpointsConfig)
     forbidden_path_keywords: list[str] = Field(
         default_factory=lambda: [
@@ -298,27 +301,50 @@ class AppConfig(BaseModel):
         return username, password
 
 
-def _load_secrets_from_env(env_file: Path | None = None) -> ApiSecrets:
-    """从 .env 文件与当前环境变量加载敏感配置。"""
+def _load_secrets_from_env(
+    env_file: Path | None = None,
+    *,
+    api_config: ApiConfig | None = None,
+) -> ApiSecrets:
+    """从 .env 文件与当前环境变量加载敏感配置，并与 config.yaml 中的非敏感协议头默认值合并。"""
     if env_file is not None and env_file.is_file():
         load_dotenv(dotenv_path=env_file, override=False, encoding="utf-8")
 
     extra_raw = os.getenv("PERF_API_EXTRA_HEADERS_JSON", "").strip()
-    extra_headers: dict[str, str] = {}
+    extra_headers: dict[str, str] = dict(api_config.default_headers) if api_config else {}
     if extra_raw:
         try:
             parsed = json.loads(extra_raw)
             if not isinstance(parsed, dict):
                 raise ValueError("PERF_API_EXTRA_HEADERS_JSON 必须是 JSON 对象")
-            extra_headers = {str(k): str(v) for k, v in parsed.items()}
+            extra_headers.update({str(k): str(v) for k, v in parsed.items()})
         except json.JSONDecodeError as exc:
             raise ValueError(f"PERF_API_EXTRA_HEADERS_JSON 解析失败: {exc}") from exc
+
+    default_token_header = (
+        api_config.token_header.strip()
+        if (api_config and api_config.token_header.strip())
+        else "Authorization"
+    )
+    default_token_prefix = (
+        api_config.token_prefix
+        if (api_config and api_config.token_prefix is not None)
+        else "Bearer "
+    )
+
+    env_token_header = os.getenv("PERF_API_TOKEN_HEADER", "").strip()
+    token_header = env_token_header or default_token_header
+    token_prefix = (
+        os.environ["PERF_API_TOKEN_PREFIX"]
+        if "PERF_API_TOKEN_PREFIX" in os.environ
+        else default_token_prefix
+    )
 
     return ApiSecrets(
         base_url_override=os.getenv("PERF_API_BASE_URL", "").strip(),
         token=os.getenv("PERF_API_TOKEN", "").strip(),
-        token_header=os.getenv("PERF_API_TOKEN_HEADER", "Authorization").strip() or "Authorization",
-        token_prefix=os.getenv("PERF_API_TOKEN_PREFIX", "Bearer "),
+        token_header=token_header,
+        token_prefix=token_prefix,
         cookie=os.getenv("PERF_API_COOKIE", "").strip(),
         extra_headers=extra_headers,
     )
@@ -412,7 +438,7 @@ def reload_secrets(config: AppConfig) -> ApiSecrets:
     """重新从 .env / 环境变量刷新内存中的敏感凭证。"""
     if config.env_file_path.is_file():
         load_dotenv(dotenv_path=config.env_file_path, override=True, encoding="utf-8")
-    config.secrets = _load_secrets_from_env(None)
+    config.secrets = _load_secrets_from_env(None, api_config=config.api)
     return config.secrets
 
 
@@ -441,8 +467,8 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     if not isinstance(raw_data, dict):
         raise ValueError(f"配置文件格式错误（根节点必须是映射对象）: {cfg_file}")
 
-    secrets = _load_secrets_from_env(base_dir / ".env")
     config = AppConfig.model_validate(raw_data)
+    secrets = _load_secrets_from_env(base_dir / ".env", api_config=config.api)
     config.base_dir = base_dir
     config.config_path = cfg_file
     config.secrets = secrets

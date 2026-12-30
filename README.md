@@ -95,18 +95,15 @@ agy --help
 
 ---
 
-## 抓包接入真实小程序后端指南
+## 同事拉取后的快速接入说明
 
-1. 复制 `.env.example` 为 `.env`，填入抓包获取的 `PERF_API_BASE_URL`、`PERF_API_TOKEN`（或 `PERF_API_COOKIE`）及必要的 `PERF_API_EXTRA_HEADERS_JSON`。
-2. 在 `config.yaml` 的 `api.endpoints` 中填入真实接口路径：
-   - `list_forms`：绩效表列表查询接口
-   - `get_form_detail`：单张考核表详情查询接口
-   - `save_review_draft`：**自评保存草稿接口**（严禁填提交/审批接口）
-   - `save_plan_draft`：**目标保存草稿接口**（严禁填提交/审批接口）
-3. 如公司接口的 JSON 字段名与默认样本不同，只需调整 `src/api_client.py` 中的：
-   - `build_review_draft_payload()` / `build_plan_draft_payload()`（请求体字段映射）
-   - `RealPerfApiClient.list_forms()` / `get_form_detail()`（响应字段映射）
+项目模板 [`config.example.yaml`](config.example.yaml) 已预置公司小程序的 `base_url`、核心接口路径（列表查询 / 详情查询 / 保存下月目标草稿）以及公共协议头（`token` 请求头与 `IsAchWx` / `xweb_xhr` / `Referer`），**无需重新手配接口路径**：
+
+1. 首次双击 `点我生成绩效.bat`，会自动把 `config.example.yaml` 复制为本地 `config.yaml` 并弹出配置向导。
+2. 只需填写你自己的代码仓库路径、勾选你的 Git 作者，并在登录步骤填入**你自己的小程序 `PERF_API_TOKEN`**（或者直接选主菜单 `[6]` 录制一次自动提取自己的 Token 到 `.env`）。
+3. 也可手动复制 `.env.example` 为 `.env`，把 `PERF_API_TOKEN` 替换为自己的 Token 后直接运行。
 4. 先加 `--dry-run --real` 验证拉取和生成是否正常，确认 `output/<YYYY-MM>/preview.md` 无误后再去掉 `--dry-run`，输入 `y` 保存草稿。
+5. 说明：`save_review_draft`（当月自评写回草稿接口）暂未抓包对接，生成自评后可直接从 `output/<YYYY-MM>/preview.md` 复制粘贴进小程序，或后续用 `[6]` 录制接入。
 
 ---
 

@@ -40,23 +40,31 @@ agy:
   max_retries: 2
 
 api:
-  base_url: "https://perf-api.your-company.internal"
+  base_url: "https://miniapi.seamaty.net"
   timeout_seconds: 20
   verify_ssl: true
   mock_dir: "mock"
+  # 同事拉取仓库后只需填自己的 PERF_API_TOKEN，无需重新抓包配置接口路径与公共请求头
+  token_header: "token"
+  token_prefix: ""
+  default_headers:
+    xweb_xhr: "1"
+    IsAchWx: "true"
+    Referer: "https://servicewechat.com/wx1bf180fa3d2aa780/86/page-frame.html"
   endpoints:
     list_forms:
-      method: "GET"
-      path: "/api/perf/forms"
+      method: "POST"
+      path: "/Performance/AchievementApplets/AchievementsAppletsMethod/SearchOwnAchievementsList"
     get_form_detail:
-      method: "GET"
-      path: "/api/perf/forms/{form_id}"
+      method: "POST"
+      path: "/Performance/AchievementApplets/AchievementsAppletsMethod/SeeAchDetails?achid={form_id}"
+    # 当月自评保存草稿接口暂未抓包对接（目前自动生成 preview.md 供直接复制，后续抓包后替换此处即可）
     save_review_draft:
       method: "POST"
       path: "/api/perf/review/draft"
     save_plan_draft:
       method: "POST"
-      path: "/api/perf/plan/draft"
+      path: "/Performance/AchievementApplets/AchievementsAppletsMethod/AddPerformancePlanning"
   forbidden_path_keywords:
     - "submit"
     - "approve"

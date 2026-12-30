@@ -425,17 +425,24 @@ def configure_api_and_login_interactive(console: Console, config: AppConfig) -> 
     env_updates: dict[str, str] = {"PERF_API_BASE_URL": config.api.base_url}
     if token:
         env_updates["PERF_API_TOKEN"] = token
-        header_name = Prompt.ask("Token 请求头名称", default=config.secrets.token_header or "Authorization").strip()
-        prefix = Prompt.ask("Token 前缀（不需要请输 none）", default=config.secrets.token_prefix)
-        env_updates["PERF_API_TOKEN_HEADER"] = header_name or "Authorization"
+        default_hdr = config.secrets.token_header or config.api.token_header or "Authorization"
+        header_name = Prompt.ask("Token 请求头名称", default=default_hdr).strip()
+        cur_prefix = config.secrets.token_prefix
+        prefix_default = cur_prefix if cur_prefix else "none"
+        prefix = Prompt.ask("Token 前缀（不需要请输 none）", default=prefix_default)
+        env_updates["PERF_API_TOKEN_HEADER"] = header_name or default_hdr
         env_updates["PERF_API_TOKEN_PREFIX"] = "" if prefix.strip().lower() == "none" else prefix
     if cookie:
         env_updates["PERF_API_COOKIE"] = cookie
 
-    if Confirm.ask("是否现在自定义小程序接口路径？（默认可先跳过）", default=False):
+    if Confirm.ask("是否现在自定义小程序接口路径？（默认已预置公司接口，可直接跳过）", default=False):
         eps = config.api.endpoints
-        eps.list_forms.path = Prompt.ask("绩效列表查询路径 (GET)", default=eps.list_forms.path).strip()
-        eps.get_form_detail.path = Prompt.ask("绩效详情查询路径 (GET)", default=eps.get_form_detail.path).strip()
+        eps.list_forms.path = Prompt.ask(
+            f"绩效列表查询路径 ({eps.list_forms.method})", default=eps.list_forms.path
+        ).strip()
+        eps.get_form_detail.path = Prompt.ask(
+            f"绩效详情查询路径 ({eps.get_form_detail.method})", default=eps.get_form_detail.path
+        ).strip()
 
         for label, attr in (("保存自评草稿路径 (POST)", "save_review_draft"), ("保存下月目标草稿路径 (POST)", "save_plan_draft")):
             current_ep: EndpointConfig = getattr(eps, attr)
