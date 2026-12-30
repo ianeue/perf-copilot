@@ -265,23 +265,64 @@ def test_extract_json_payload_variants() -> None:
     structured = json.dumps({"status": "SUCCESS", "structured_output": {"month": "2027-01", "summary": "ok"}})
     assert extract_json_payload(structured, expected_keys={"month"})["summary"] == "ok"
 
+    # agy --output-format stream-json NDJSON 事件流
+    ndjson_stream = "\n".join(
+        [
+            json.dumps({"event": "init", "conversation_id": "cid-1"}),
+            json.dumps({"event": "step_update", "step_update": {"step_index": 1, "text_delta": '{"month": "old"}'}}),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": '{"month": "2027-01", "summary": "final"}',
+                        "structured_output": {"month": "2027-01", "summary": "final_structured"},
+                    },
+                }
+            ),
+        ]
+    )
+    assert extract_json_payload(ndjson_stream, expected_keys={"month"})["summary"] == "final_structured"
 
-def test_agy_runner_build_command_fixes_bare_p_flag(tmp_path: Path) -> None:
-    """确保裸 -p 不会误吞后续 --output-format，且启用 --json-schema 时自动保证 --output-format json。"""
+    # stream-json 返回错误状态时应显式报错
+    err_stream = "\n".join(
+        [
+            json.dumps({"event": "init", "conversation_id": "cid-2"}),
+            json.dumps({"event": "result", "result": {"status": "ERROR", "error": "quota exceeded"}}),
+        ]
+    )
+    with pytest.raises(ValueError, match="quota exceeded"):
+        extract_json_payload(err_stream, expected_keys={"month"})
+
+
+def test_agy_runner_build_command_upgrades_legacy_p_to_stream_json(tmp_path: Path) -> None:
+    """确保旧配置中的 -p / -p=<占位句> 自动升级为 stream-json，避免 agy CLI 忽略 stdin。"""
     schema_path = tmp_path / "schema.json"
     schema_path.write_text("{}", encoding="utf-8")
     runner = AgyRunner(
         AgyConfig(
-            args_template=["-p", "--output-format", "text", "--disable-slash-commands"],
+            args_template=[
+                "-p=请严格按照 stdin 执行",
+                "--output-format",
+                "json",
+                "--disable-slash-commands",
+                "--mode",
+                "plan",
+            ],
             use_json_schema=True,
             timeout_seconds=120,
         )
     )
     cmd, stdin_payload = runner._build_command("agy", "完整提示词", schema_file=schema_path, prompt_file=None)
-    assert stdin_payload == "完整提示词"
-    assert any(a.startswith("-p=") for a in cmd)
-    fmt_idx = cmd.index("--output-format")
-    assert cmd[fmt_idx + 1] == "json"
+    assert stdin_payload is not None
+    parsed_stdin = json.loads(stdin_payload)
+    assert parsed_stdin == {"event": "user", "message": {"content": "完整提示词"}}
+    assert not any(a == "-p" or a.startswith("-p=") for a in cmd)
+    assert "--mode" not in cmd
+    in_idx = cmd.index("--input-format")
+    assert cmd[in_idx + 1] == "stream-json"
+    out_idx = cmd.index("--output-format")
+    assert cmd[out_idx + 1] == "stream-json"
     assert "--json-schema" in cmd
     assert "--print-timeout" in cmd and "120s" in cmd
 

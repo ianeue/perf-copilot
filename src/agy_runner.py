@@ -21,9 +21,6 @@ ModelT = TypeVar("ModelT", bound=BaseModel)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _WRAPPER_KEYS = ("structured_output", "result", "response", "content", "output", "text", "message")
-_DEFAULT_STDIN_PRINT_INSTRUCTION = (
-    "请严格按照标准输入（stdin）中的完整提示词、真实素材与 JSON Schema 执行任务，仅输出一个合法的纯 JSON 对象，不要输出任何额外说明。"
-)
 
 
 class AgyRunnerError(RuntimeError):
@@ -103,9 +100,33 @@ def extract_json_payload(raw_output: str, expected_keys: set[str] | None = None)
                         pass
         return obj
 
+    # 0. 优先识别 agy --output-format stream-json 的 NDJSON 事件流（提取最终 result 事件）
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if len(lines) >= 2:
+        for line in reversed(lines):
+            if not (line.startswith("{") and line.endswith("}")):
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict) or ev.get("event") != "result":
+                continue
+            result_obj = ev.get("result")
+            if isinstance(result_obj, dict):
+                if str(result_obj.get("status", "")).upper() == "ERROR":
+                    err_msg = result_obj.get("error") or result_obj.get("response") or "未知 CLI 错误"
+                    raise ValueError(f"agy CLI 返回错误状态: {err_msg}")
+                unwrapped = _try_unwrap_dict(result_obj)
+                if unwrapped is not None:
+                    return unwrapped
+
     # 1. 直接解析整体文本
     try:
         parsed = json.loads(cleaned)
+        if isinstance(parsed, dict) and str(parsed.get("status", "")).upper() == "ERROR":
+            err_msg = parsed.get("error") or parsed.get("response") or "未知 CLI 错误"
+            raise ValueError(f"agy CLI 返回错误状态: {err_msg}")
         unwrapped = _try_unwrap_dict(parsed)
         if unwrapped is not None:
             return unwrapped
@@ -167,19 +188,40 @@ class AgyRunner:
         )
 
     @staticmethod
+    def _set_flag_value(rendered_args: list[str], flag: str, value: str) -> None:
+        """设置或覆写形如 `--flag val` / `--flag=val` 的命令行参数。"""
+        prefix = f"{flag}="
+        for i, arg in enumerate(rendered_args):
+            if arg == flag and i + 1 < len(rendered_args):
+                rendered_args[i + 1] = value
+                return
+            if arg.startswith(prefix):
+                rendered_args[i] = f"{flag}={value}"
+                return
+        rendered_args.extend([flag, value])
+
+    @staticmethod
+    def _get_flag_value(rendered_args: list[str], flag: str) -> str | None:
+        """读取形如 `--flag val` / `--flag=val` 的参数值。"""
+        prefix = f"{flag}="
+        for i, arg in enumerate(rendered_args):
+            if arg == flag and i + 1 < len(rendered_args):
+                return rendered_args[i + 1]
+            if arg.startswith(prefix):
+                return arg.split("=", 1)[1]
+        return None
+
+    @staticmethod
     def _ensure_json_output_format(rendered_args: list[str]) -> None:
         """确保使用 --json-schema 时 --output-format 为 json 或 stream-json。"""
-        for i, arg in enumerate(rendered_args):
-            if arg == "--output-format" and i + 1 < len(rendered_args):
-                if rendered_args[i + 1] not in ("json", "stream-json"):
-                    rendered_args[i + 1] = "json"
-                return
-            if arg.startswith("--output-format="):
-                val = arg.split("=", 1)[1]
-                if val not in ("json", "stream-json"):
-                    rendered_args[i] = "--output-format=json"
-                return
-        rendered_args.extend(["--output-format", "json"])
+        cur = AgyRunner._get_flag_value(rendered_args, "--output-format")
+        if cur not in ("json", "stream-json"):
+            AgyRunner._set_flag_value(rendered_args, "--output-format", "json")
+
+    @staticmethod
+    def format_stream_json_user_message(prompt: str) -> str:
+        """将完整提示词编码为 agy `--input-format stream-json` 所需的单行 NDJSON 用户事件。"""
+        return json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
 
     def _build_command(
         self,
@@ -190,10 +232,15 @@ class AgyRunner:
     ) -> tuple[list[str], str | None]:
         """构建命令行参数与标准输入内容。
 
-        注意：agy CLI 的 -p / --print 参数要求绑定提示词字符串（-p=...）；
-        长提示词与大量 Git 日志通过 UTF-8 stdin 管道传入，避免 Windows 命令行长度限制与参数误吞。
+        关键说明：
+        - agy CLI 的 `-p` / `--print` 模式不读取 stdin，且直接传超长提示词会触发 Windows 命令行长度限制；
+        - 因此当模板未显式使用 `{prompt}` / `{prompt_file}` 占位符时，统一通过
+          `--input-format stream-json --output-format stream-json` 从 UTF-8 stdin 管道传入 NDJSON 用户消息，
+          既不受命令行长度限制，又能兼容旧版 config.yaml 中误配的 `-p=...` 配置。
         """
-        uses_prompt_placeholder = False
+        uses_prompt_placeholder = any(
+            ("{prompt}" in a or "{prompt_file}" in a) for a in self.config.args_template
+        )
         rendered_args: list[str] = []
 
         raw_args = list(self.config.args_template)
@@ -201,25 +248,43 @@ class AgyRunner:
         while idx < len(raw_args):
             arg = raw_args[idx]
             if "{prompt_file}" in arg:
-                uses_prompt_placeholder = True
                 rendered_args.append(arg.replace("{prompt_file}", str(prompt_file or "")))
             elif "{prompt}" in arg:
-                uses_prompt_placeholder = True
                 rendered_args.append(arg.replace("{prompt}", prompt))
             elif "{schema_file}" in arg and schema_file is not None:
                 rendered_args.append(arg.replace("{schema_file}", str(schema_file)))
-            elif arg in ("-p", "--print", "--prompt"):
-                # 兼容旧配置中的裸 -p：若后面没有非选项参数，则绑定默认 stdin 指引，防止吞掉后续 --output-format 等参数
-                next_arg = raw_args[idx + 1] if idx + 1 < len(raw_args) else None
-                if next_arg is None or next_arg.startswith("-"):
-                    rendered_args.append(f"{arg}={_DEFAULT_STDIN_PRINT_INSTRUCTION}")
-                else:
-                    rendered_args.append(arg)
-                    rendered_args.append(next_arg)
-                    idx += 1
+            elif not uses_prompt_placeholder and (
+                arg in ("-p", "--print", "--prompt")
+                or arg.startswith(("-p=", "--print=", "--prompt="))
+            ):
+                # 旧配置使用 -p / -p=<提示语> + stdin 会导致 agy CLI 忽略 stdin，自动剥离并升级为 stream-json
+                if arg in ("-p", "--print", "--prompt"):
+                    next_arg = raw_args[idx + 1] if idx + 1 < len(raw_args) else None
+                    if next_arg is not None and not next_arg.startswith("-"):
+                        idx += 1
             else:
                 rendered_args.append(arg)
             idx += 1
+
+        if not uses_prompt_placeholder:
+            # 启用 --disable-slash-commands 时，--mode plan 无效且会产生 stderr 警告，自动移除保持输出干净
+            if "--disable-slash-commands" in rendered_args:
+                cleaned_args: list[str] = []
+                i = 0
+                while i < len(rendered_args):
+                    cur = rendered_args[i]
+                    if cur == "--mode" and i + 1 < len(rendered_args) and rendered_args[i + 1] == "plan":
+                        i += 2
+                        continue
+                    if cur == "--mode=plan":
+                        i += 1
+                        continue
+                    cleaned_args.append(cur)
+                    i += 1
+                rendered_args = cleaned_args
+
+            self._set_flag_value(rendered_args, "--input-format", "stream-json")
+            self._set_flag_value(rendered_args, "--output-format", "stream-json")
 
         if self.config.model.strip() and "--model" not in rendered_args:
             rendered_args.extend(["--model", self.config.model.strip()])
@@ -236,15 +301,18 @@ class AgyRunner:
             self._ensure_json_output_format(rendered_args)
             rendered_args.extend(["--json-schema", str(schema_file)])
 
-        has_print_flag = any(
-            a in ("-p", "--print", "--prompt")
-            or a.startswith(("-p=", "--print=", "--prompt="))
-            for a in rendered_args
+        is_headless_print = (
+            self._get_flag_value(rendered_args, "--input-format") == "stream-json"
+            or any(
+                a in ("-p", "--print", "--prompt")
+                or a.startswith(("-p=", "--print=", "--prompt="))
+                for a in rendered_args
+            )
         )
-        if has_print_flag and "--print-timeout" not in rendered_args:
+        if is_headless_print and "--print-timeout" not in rendered_args:
             rendered_args.extend(["--print-timeout", f"{self.config.timeout_seconds}s"])
 
-        stdin_payload = None if uses_prompt_placeholder else prompt
+        stdin_payload = None if uses_prompt_placeholder else self.format_stream_json_user_message(prompt)
         return [executable, *rendered_args], stdin_payload
 
     def _invoke_once(self, prompt: str, schema_dict: dict[str, Any] | None = None) -> str:

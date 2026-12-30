@@ -135,12 +135,11 @@ class AgyConfig(BaseModel):
     command: str = "agy"
     args_template: list[str] = Field(
         default_factory=lambda: [
+            "--input-format",
+            "stream-json",
             "--output-format",
-            "json",
+            "stream-json",
             "--disable-slash-commands",
-            "--mode",
-            "plan",
-            "-p=请严格按照标准输入（stdin）中的完整提示词、真实素材与 JSON Schema 执行任务，仅输出一个合法的纯 JSON 对象，不要输出任何额外说明。",
         ]
     )
     model: str = ""
