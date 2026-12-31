@@ -51,7 +51,11 @@ perf-copilot/
 
 ## 快速上手
 
-### 1. 安装依赖（Python 3.10+）
+### 1. 环境准备（Python 3.10+）
+
+首次双击 **`点我启动助手.bat`** 时会自动检测本机 Python 3.10+、创建 `.venv` 虚拟环境并安装 `requirements.txt` 依赖（默认源失败时会自动切换清华镜像源重试），通常无需手动安装。
+
+如需手动初始化或在纯命令行使用：
 
 ```powershell
 python -m venv .venv
