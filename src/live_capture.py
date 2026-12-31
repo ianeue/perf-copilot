@@ -53,11 +53,16 @@ def find_free_local_port(preferred: int = 8899) -> int:
 
 def locate_mitmdump() -> str | None:
     """优先查找当前虚拟环境内的 mitmdump，其次查找 PATH。"""
-    scripts_dir = Path(sys.executable).resolve().parent
-    for name in ("mitmdump.exe", "mitmdump"):
-        candidate = scripts_dir / name
-        if candidate.is_file():
-            return str(candidate)
+    # 注意：macOS/Linux 下 .venv/bin/python 通常是软链接，必须先检查未解引用的 parent 目录
+    candidate_dirs: list[Path] = []
+    for d in (Path(sys.executable).parent, Path(sys.executable).resolve().parent):
+        if d not in candidate_dirs:
+            candidate_dirs.append(d)
+    for scripts_dir in candidate_dirs:
+        for name in ("mitmdump.exe", "mitmdump"):
+            candidate = scripts_dir / name
+            if candidate.is_file():
+                return str(candidate)
     return shutil.which("mitmdump")
 
 

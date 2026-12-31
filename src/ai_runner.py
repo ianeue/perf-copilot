@@ -406,9 +406,33 @@ def _extra_search_dirs(provider: AiProvider) -> list[Path]:
         if os.name == "nt":
             dirs.append(Path(r"C:\Program Files\nodejs"))
 
-    # macOS / Linux 常见 Homebrew 与系统全局路径（兼容 Apple Silicon /opt/homebrew/bin）
+    # macOS / Linux 常见 Homebrew、Node 版本管理器与 App 内置 CLI 路径（兼容 Apple Silicon /opt/homebrew/bin）
     if os.name != "nt":
-        dirs.extend([Path("/opt/homebrew/bin"), Path("/usr/local/bin")])
+        dirs.extend(
+            [
+                Path("/opt/homebrew/bin"),
+                Path("/usr/local/bin"),
+                home / ".volta" / "bin",
+                home / ".asdf" / "shims",
+                home / ".nodenv" / "shims",
+                home / ".fnm" / "current" / "bin",
+            ]
+        )
+        if provider == "codex":
+            nvm_versions = home / ".nvm" / "versions" / "node"
+            if nvm_versions.is_dir():
+                try:
+                    for ver_dir in sorted(nvm_versions.iterdir(), reverse=True):
+                        bin_dir = ver_dir / "bin"
+                        if bin_dir.is_dir():
+                            dirs.append(bin_dir)
+                except OSError:
+                    pass
+        if sys.platform == "darwin":
+            if provider == "agy":
+                dirs.append(Path("/Applications/Antigravity.app/Contents/Resources/app/bin"))
+            elif provider == "cursor":
+                dirs.append(Path("/Applications/Cursor.app/Contents/Resources/app/bin"))
 
     return [d for d in dirs if d and d.is_dir()]
 
@@ -961,9 +985,11 @@ class CursorCliRunner(BaseCliRunner):
             if desktop
             else ""
         )
+        install_cmd = _cursor_install_command()
+        shell_hint = "PowerShell" if sys.platform == "win32" else "终端"
         raise AiRunnerError(
             f"未找到本地 Cursor CLI 可执行文件 (`cursor-agent` / `agent`){extra_note}。"
-            "请在配置菜单中一键安装，或运行 PowerShell：`irm 'https://cursor.com/install?win32=true' | iex`。",
+            f"请在配置菜单中一键安装，或在{shell_hint}运行：`{install_cmd}`。",
             provider="cursor",
             is_missing_cli=True,
         )
@@ -1269,12 +1295,13 @@ def install_provider_interactive(
     spec = get_provider_spec(provider)
 
     if spec.install_mode == "manual":
+        agy_bin_name = "agy.exe" if sys.platform == "win32" else "agy"
         console.print(
             Panel(
                 f"[bold]{spec.label}[/bold] 暂不支持通用脚本自动下载。\n\n"
                 "请按以下方式准备环境：\n"
                 "1. 安装 Antigravity / agy CLI 并确认 `agy` 已加入系统 PATH；\n"
-                "2. 或者在「AI 引擎高级设置」中直接指定 `agy.exe` 的完整路径；\n"
+                f"2. 或者在「AI 引擎高级设置」中直接指定 `{agy_bin_name}` 的完整路径；\n"
                 "3. 如果你平时用 Cursor 或 Codex，也可以直接切换到 Cursor CLI / Codex CLI。",
                 title="安装指引 - agy CLI",
                 border_style="yellow",
@@ -1407,13 +1434,14 @@ def install_provider_interactive(
         )
         return True
 
+    launcher_name = "点我启动助手.command" if sys.platform == "darwin" else "点我启动助手.bat"
     console.print(
         Panel(
             f"[bold red]未能自动完成 {spec.label} 安装或暂未在 PATH 中检测到可执行文件。[/bold red]\n\n"
             "常见排查与手动安装方式：\n"
             f"1. 手动在新终端执行：[bold]{spec.install_display_cmd}[/bold]\n"
             "2. 如在公司内网，请确认 HTTP/HTTPS 代理已配置；\n"
-            "3. 若安装程序已成功但尚未写入当前窗口，重新双击 `点我启动助手.bat` 即可生效。",
+            f"3. 若安装程序已成功但尚未写入当前窗口，重新双击 `{launcher_name}` 即可生效。",
             title="安装未完成",
             border_style="red",
         )

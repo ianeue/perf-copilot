@@ -24,7 +24,7 @@ import httpx
 import yaml
 from pydantic import BaseModel, Field
 
-from src.config import AppConfig
+from src.config import AppConfig, clean_path_input
 from src.worklog import WorklogDraft, WorklogEntry
 
 # 东八区（Asia/Shanghai 永久 UTC+8，无夏令时；不依赖 Windows tzdata）
@@ -36,6 +36,7 @@ MAX_RECORDS_PER_REQUEST = 500
 WECOM_ERRCODE_HINTS: dict[int, str] = {
     40031: "人员字段无法匹配到本企业成员，请检查工作日志中的「人员」中文姓名是否与企微通讯录一致。",
     60020: "出口 IP 不在 Webhook 来源白名单中，请检查表格「接收外部数据」里的 IP 白名单设置。",
+    840001: "Webhook 地址无效或已失效：请检查表格「接收外部数据」是否已点击保存并开启，确认 key 完整无截断且未被重新生成，然后重新粘贴配置。",
     851003: "无权写入该表格，请确认 Webhook 未被停用或重新生成。",
     2022004: "字段 ID 不存在，请核对「工作日志表」接收外部数据示例 JSON 中的 field_id。",
     2023010: "选项值不合法，请核对字段值格式。",
@@ -126,10 +127,14 @@ class WecomPushResult(BaseModel):
 
 
 def assert_safe_wecom_webhook_url(url: str) -> str:
-    """校验智能表格 Webhook 地址格式合法（必须是 wedoc/smartsheet/webhook 且携带 key）。"""
-    cleaned = (url or "").strip()
+    """校验智能表格 Webhook 地址格式合法（必须是 wedoc/smartsheet/webhook 且携带单个合法 key）。"""
+    cleaned = (url or "").strip().strip('"').strip("'").strip()
     if not cleaned:
         raise WecomApiError("缺少企业微信智能表格 Webhook 地址（.env 中的 WECOM_WEBHOOK_URL）。")
+    if cleaned.lower().count("http://") + cleaned.lower().count("https://") > 1:
+        raise WecomUnsafeOperationError("安全拦截：Webhook 地址疑似重复粘贴了多次，请仅粘贴单个完整 URL。")
+    if any(ch.isspace() for ch in cleaned):
+        raise WecomUnsafeOperationError("安全拦截：Webhook 地址包含空格或换行，请核对后重新粘贴。")
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("https", "http") or not parsed.netloc:
         raise WecomUnsafeOperationError(f"安全拦截：Webhook 地址格式非法（需为完整 https:// URL）：{cleaned!r}")
@@ -138,8 +143,14 @@ def assert_safe_wecom_webhook_url(url: str) -> str:
             f"安全红线拦截：Webhook 路径必须为 /cgi-bin/wedoc/smartsheet/webhook，当前为 {parsed.path!r}"
         )
     qs = parse_qs(parsed.query)
-    if not qs.get("key") or not qs["key"][0].strip():
-        raise WecomUnsafeOperationError("安全拦截：Webhook 地址缺少必需的 key 查询参数。")
+    key_vals = qs.get("key")
+    if not key_vals or len(key_vals) != 1 or not key_vals[0].strip():
+        raise WecomUnsafeOperationError("安全拦截：Webhook 地址缺少必需的单个 key 查询参数。")
+    key = key_vals[0].strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", key):
+        raise WecomUnsafeOperationError(
+            "安全拦截：Webhook 的 key 参数包含非法字符（可能重复粘贴或带入了多余文本），请重新复制完整地址。"
+        )
     return cleaned
 
 
@@ -419,7 +430,7 @@ def find_worklog_draft_files(output_root: Path) -> list[Path]:
 
 
 def resolve_worklog_draft_path(output_root: Path, target: str) -> Path:
-    cleaned = target.strip().strip('"').strip("'")
+    cleaned = clean_path_input(target)
     direct = Path(cleaned).expanduser()
     if direct.is_file():
         return direct.resolve()

@@ -6,6 +6,7 @@ import calendar
 import json
 import os
 import re
+import shlex
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -17,6 +18,27 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 MONTH_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 DATE_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
+_POSIX_SHELL_UNESCAPE_RE = re.compile(r"\\([ \t()\[\]&'\"\\;~$#*?<>|`!])")
+
+
+def clean_path_input(raw: str, *, posix: bool | None = None) -> str:
+    """清理终端输入的路径（兼容 Windows 拖入带引号与 macOS 访达拖入带反斜杠转义空格）。"""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        return cleaned[1:-1].strip()
+
+    is_posix = (os.name != "nt") if posix is None else posix
+    if is_posix and "\\" in cleaned:
+        try:
+            tokens = shlex.split(cleaned, posix=True)
+            if len(tokens) == 1:
+                return tokens[0].strip()
+        except ValueError:
+            pass
+        return _POSIX_SHELL_UNESCAPE_RE.sub(r"\1", cleaned).strip()
+    return cleaned
 
 
 def validate_date_str(raw: str) -> date:

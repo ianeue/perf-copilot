@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -200,8 +201,46 @@ def _base_utf8_env() -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
-    env["LC_ALL"] = "C.UTF-8"
+    if sys.platform == "darwin":
+        # macOS（Darwin）无 C.UTF-8 locale，设置 en_US.UTF-8 避免 git/子进程报 setlocale 警告
+        cur_locale = env.get("LC_ALL") or env.get("LANG") or ""
+        env["LC_ALL"] = cur_locale if "UTF-8" in cur_locale.upper() else "en_US.UTF-8"
+    else:
+        env["LC_ALL"] = "C.UTF-8"
     return env
+
+
+def _create_askpass_script(py_code: str, *, is_windows: bool | None = None) -> tuple[Path, dict[str, str]]:
+    """生成跨平台临时 GIT_ASKPASS 脚本（Windows 用 .cmd，macOS/Linux 用可执行 .sh）。"""
+    win = (os.name == "nt") if is_windows is None else is_windows
+    extra_env: dict[str, str] = {}
+    if win:
+        # 通过环境变量传入 Python 路径，避免中文路径在 .cmd 脚本中受代码页影响
+        extra_env["PERF_GIT_PYTHON"] = sys.executable
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".cmd",
+            encoding="ascii",
+            newline="\r\n",
+            delete=False,
+        ) as f:
+            f.write(f'@echo off\n"%PERF_GIT_PYTHON%" -c "{py_code}" %*\n')
+            script_path = Path(f.name)
+    else:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".sh",
+            encoding="utf-8",
+            newline="\n",
+            delete=False,
+        ) as f:
+            f.write(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(py_code)} "$@"\n')
+            script_path = Path(f.name)
+        try:
+            os.chmod(script_path, 0o700)
+        except OSError:
+            pass
+    return script_path, extra_env
 
 
 @contextmanager
@@ -211,7 +250,7 @@ def _git_auth_context(
 ) -> Iterator[tuple[dict[str, str], list[str]]]:
     """当 .env 提供了 HTTPS 账号密码时，通过临时 GIT_ASKPASS 安全注入，绝不落盘到 .git/config。
 
-    若未在 .env 配置账号密码，则不覆盖系统凭据机制（自动复用 Windows Git Credential Manager 或 SSH Key）。
+    若未在 .env 配置账号密码，则不覆盖系统凭据机制（自动复用 Windows 凭据管理器 / macOS 钥匙串或 SSH Key）。
     """
     env = _base_utf8_env()
     extra_git_opts: list[str] = []
@@ -222,21 +261,14 @@ def _git_auth_context(
 
     askpass_script: Path | None = None
     try:
-        # 使用当前 Python 解释器作为 askpass 处理器，跨 Windows cmd/PowerShell 稳定输出 UTF-8
+        # 使用当前 Python 解释器作为 askpass 处理器，跨 Windows / macOS / Linux 稳定输出 UTF-8
         py_code = (
             "import os, sys; "
             "p = (sys.argv[1] if len(sys.argv) > 1 else '').lower(); "
             "print(os.environ.get('PERF_GIT_AUTH_USER', '') if 'user' in p else os.environ.get('PERF_GIT_AUTH_PASS', ''))"
         )
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            suffix=".cmd",
-            encoding="ascii",
-            errors="ignore",
-            delete=False,
-        ) as f:
-            f.write(f'@echo off\r\n"{sys.executable}" -c "{py_code}" %*\r\n')
-            askpass_script = Path(f.name)
+        askpass_script, script_env = _create_askpass_script(py_code)
+        env.update(script_env)
 
         env["GIT_ASKPASS"] = str(askpass_script)
         env["GIT_TERMINAL_PROMPT"] = "0"

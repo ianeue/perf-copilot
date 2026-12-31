@@ -1,7 +1,7 @@
 """perf-copilot 主入口：交互式菜单 + CLI 参数模式。
 
 支持：
-- 双击 `点我启动助手.bat` 启动简洁交互菜单
+- Windows 双击 `点我启动助手.bat` / macOS 双击 `点我启动助手.command` 启动简洁交互菜单
 - 命令行模式：`python -m src.main --mode review|plan|both [--month YYYY-MM] [--dry-run] [--mock|--real]`
 
 【安全红线】
@@ -52,6 +52,7 @@ from src.config import (
     AiProvider,
     AppConfig,
     WorklogRole,
+    clean_path_input,
     get_current_month,
     get_next_month,
     load_config,
@@ -1365,10 +1366,12 @@ def _run_worklog_submenu(
             console.print(
                 "\n[dim]提示：可直接把禅道导出的 CSV（含无后缀 csv）/ XLSX 文件或存放多月导出的文件夹拖入下方；输入 clear 清空。[/dim]"
             )
-            raw_zt = Prompt.ask(
-                "禅道导出路径（回车保留当前）",
-                default=config.worklog.zentao_file,
-            ).strip().strip('"').strip("'")
+            raw_zt = clean_path_input(
+                Prompt.ask(
+                    "禅道导出路径（回车保留当前）",
+                    default=config.worklog.zentao_file,
+                )
+            )
             if raw_zt.lower() == "clear":
                 config.worklog.zentao_file = ""
                 config.worklog.zentao_user = ""
@@ -1447,7 +1450,9 @@ def _run_worklog_submenu(
             console.print(
                 "[dim]如需使用真实打卡时间，可回主菜单选 [3] 小程序登录与抓包，或把本地考勤 .json/.csv 拖入下方：[/dim]"
             )
-            raw_att = Prompt.ask("本地打卡文件路径（直接回车跳过并继续生成）", default="").strip().strip('"').strip("'")
+            raw_att = clean_path_input(
+                Prompt.ask("本地打卡文件路径（直接回车跳过并继续生成）", default="")
+            )
             if raw_att:
                 att_file_path = Path(raw_att).expanduser().resolve()
 
@@ -1456,7 +1461,7 @@ def _run_worklog_submenu(
             console.print(
                 "[dim]提示：当前为测试角色且尚未配置禅道导出文件，可直接拖入禅道导出的 CSV/XLSX 文件或文件夹（直接回车跳过）：[/dim]"
             )
-            raw_zt_once = Prompt.ask("本次禅道导出路径（回车跳过）", default="").strip().strip('"').strip("'")
+            raw_zt_once = clean_path_input(Prompt.ask("本次禅道导出路径（回车跳过）", default=""))
             if raw_zt_once:
                 zt_file_path = Path(raw_zt_once).expanduser().resolve()
 

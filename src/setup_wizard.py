@@ -39,6 +39,7 @@ from src.config import (
     EndpointConfig,
     RepoConfig,
     RepoRole,
+    clean_path_input,
     infer_project_name_from_repo,
     mask_secret,
     reload_secrets,
@@ -57,11 +58,8 @@ from src.wecom_smartsheet import (
 
 
 def _clean_dragged_path(raw: str) -> str:
-    """清理用户从 Windows 资源管理器拖入终端时自动带上的引号与空格。"""
-    cleaned = raw.strip()
-    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
-        cleaned = cleaned[1:-1].strip()
-    return cleaned
+    """清理用户从 Windows 资源管理器 / macOS 访达拖入终端时自动带上的引号、空格或反斜杠转义。"""
+    return clean_path_input(raw)
 
 
 def _detect_global_git_identity() -> list[tuple[str, str]]:
@@ -172,7 +170,7 @@ def configure_git_http_credentials(
     console.print(
         Panel(
             "说明：HTTPS 远程仓库的账号密码（或 Personal Access Token）只会保存到本地 [bold].env[/bold]（已忽略不入库）。\n"
-            "如果你的 Windows 凭据管理器已经记住密码，可直接留空跳过。",
+            "如果你的系统凭据管理器（Windows 凭据管理器 / macOS 钥匙串）已经记住密码，可直接留空跳过。",
             title=f"Git HTTPS 登录配置（前缀 {env_prefix}）",
             border_style="blue",
         )
@@ -216,7 +214,7 @@ def _prompt_repo_role(console: Console, current: RepoRole = "inherit") -> RepoRo
 
 def _prompt_add_local_repo(console: Console, config: AppConfig) -> RepoConfig | None:
     console.print(
-        "[dim]提示：可直接把文件夹从资源管理器拖入此窗口，单仓库或多子仓库父目录都能自动识别。[/dim]"
+        "[dim]提示：可直接把文件夹从资源管理器 / 访达（Finder）拖入此窗口，单仓库或多子仓库父目录都能自动识别。[/dim]"
     )
     while True:
         raw_path = Prompt.ask("请输入本地项目目录路径（输入 q 取消）").strip()
@@ -619,15 +617,14 @@ def configure_wecom_smartsheet_interactive(console: Console, config: AppConfig) 
 
     while True:
         raw_wh = Prompt.ask(
-            "1) Webhook 地址（不回显；回车保留当前）",
-            password=True,
+            "1) Webhook 地址（直接粘贴完整 URL；回车保留当前）",
             default="",
         ).strip()
         if not raw_wh:
             break
         try:
-            assert_safe_wecom_webhook_url(raw_wh)
-            update_env_file(config.env_file_path, {"WECOM_WEBHOOK_URL": raw_wh})
+            cleaned_wh = assert_safe_wecom_webhook_url(raw_wh)
+            update_env_file(config.env_file_path, {"WECOM_WEBHOOK_URL": cleaned_wh})
             reload_secrets(config)
             console.print(f"[green]✓[/green] Webhook 地址已安全保存至 {config.env_file_path.name}")
             break

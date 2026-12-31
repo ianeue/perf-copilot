@@ -130,6 +130,16 @@ def test_webhook_safety_guards_and_validation(tmp_path: Path, monkeypatch: pytes
         assert_safe_wecom_webhook_url("https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/delete_records?key=abc")
     with pytest.raises(WecomUnsafeOperationError):
         assert_safe_wecom_webhook_url("https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook")
+    # 防止不回显/手误重复粘贴两次导致 invalid webhook
+    with pytest.raises(WecomUnsafeOperationError, match="重复粘贴"):
+        assert_safe_wecom_webhook_url(
+            "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key=4PAJ1234Ujgn"
+            "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key=4PAJ1234Ujgn"
+        )
+    with pytest.raises(WecomUnsafeOperationError):
+        assert_safe_wecom_webhook_url(
+            "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key=abc def"
+        )
     with pytest.raises(WecomUnsafeOperationError):
         assert_add_only_webhook_payload({"update_records": []})
     with pytest.raises(WecomUnsafeOperationError):
@@ -174,6 +184,7 @@ def test_webhook_safety_guards_and_validation(tmp_path: Path, monkeypatch: pytes
     [
         (40031, "invalid userid list", "中文姓名"),
         (60020, "not allow to access from your ip", "白名单"),
+        (840001, "invalid webhook", "Webhook 地址无效"),
         (851003, "no authority", "无权写入"),
         (2022004, "field not found", "字段 ID"),
         (45033, "freq limit", "频率限制"),

@@ -1746,6 +1746,119 @@ def test_macos_network_service_order_and_proxy_guard_roundtrip(
     assert "⌘+Q" in mac_diag and "钥匙串访问" in mac_diag
 
 
+def test_clean_path_input_windows_and_macos_drag_drop() -> None:
+    """验证路径清理兼容 Windows 引号路径与 macOS 访达反斜杠转义路径。"""
+    from src.config import clean_path_input
+
+    # Windows 带引号与中文路径（保留反斜杠）
+    assert clean_path_input('  "D:\\projects\\测试 目录"  ', posix=False) == "D:\\projects\\测试 目录"
+    assert clean_path_input("D:\\projects\\MES", posix=False) == "D:\\projects\\MES"
+
+    # macOS 访达拖入 Terminal（反斜杠转义空格与括号 + 末尾空格）
+    assert (
+        clean_path_input(r"/Users/ian/My\ Projects/测试\ 目录/bug\ \(1\).csv ", posix=True)
+        == "/Users/ian/My Projects/测试 目录/bug (1).csv"
+    )
+    assert (
+        clean_path_input(r"/Users/ian/ian\'s\ repo ", posix=True)
+        == "/Users/ian/ian's repo"
+    )
+    # macOS 直接粘贴未转义的带空格路径也应保持原样
+    assert (
+        clean_path_input("  /Users/ian/My Projects/MES  ", posix=True)
+        == "/Users/ian/My Projects/MES"
+    )
+    # macOS 单引号包裹路径
+    assert (
+        clean_path_input("'/Users/ian/My Projects/MES'", posix=True)
+        == "/Users/ian/My Projects/MES"
+    )
+
+
+def test_git_askpass_and_locale_macos_compatibility(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 macOS 下 GIT_ASKPASS 生成可执行 .sh（LF）及合法 en_US.UTF-8 locale。"""
+    import src.git_collector as gc
+
+    monkeypatch.setattr(gc.sys, "platform", "darwin")
+    monkeypatch.delenv("LC_ALL", raising=False)
+    monkeypatch.delenv("LANG", raising=False)
+    mac_env = gc._base_utf8_env()
+    assert mac_env["LC_ALL"] == "en_US.UTF-8"
+
+    sh_path, sh_env = gc._create_askpass_script("print('ok')", is_windows=False)
+    try:
+        assert sh_path.suffix == ".sh"
+        assert sh_env == {}
+        raw = sh_path.read_bytes()
+        assert raw.startswith(b"#!/bin/sh\n")
+        assert b"\r\n" not in raw
+    finally:
+        sh_path.unlink(missing_ok=True)
+
+    cmd_path, cmd_env = gc._create_askpass_script("print('ok')", is_windows=True)
+    try:
+        assert cmd_path.suffix == ".cmd"
+        assert cmd_env["PERF_GIT_PYTHON"] == gc.sys.executable
+        text = cmd_path.read_text(encoding="ascii")
+        assert "%PERF_GIT_PYTHON%" in text
+    finally:
+        cmd_path.unlink(missing_ok=True)
+
+
+def test_locate_mitmdump_prefers_venv_dir_before_symlink_resolve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 macOS .venv/bin/python 软链接场景下，优先命中虚拟环境目录内的 mitmdump。"""
+    import src.live_capture as lc
+
+    real_bin = tmp_path / "homebrew" / "bin"
+    real_bin.mkdir(parents=True)
+    real_py = real_bin / "python3.12"
+    real_py.write_text("", encoding="utf-8")
+
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_mitmdump = venv_bin / "mitmdump"
+    venv_mitmdump.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_venv_py = venv_bin / "python"
+
+    class _FakePath(type(Path())):  # type: ignore[misc]
+        pass
+
+    orig_path = lc.Path
+
+    def fake_path_factory(arg: Any) -> Path:
+        p = orig_path(arg)
+        if str(arg) == str(fake_venv_py):
+            class _SymlinkLikePath(orig_path):  # type: ignore[misc]
+                def resolve(self, strict: bool = False) -> Path:
+                    return real_py
+
+            return _SymlinkLikePath(arg)
+        return p
+
+    monkeypatch.setattr(lc.sys, "executable", str(fake_venv_py))
+    monkeypatch.setattr(lc, "Path", fake_path_factory)
+    monkeypatch.setattr(lc.shutil, "which", lambda _: None)
+
+    assert lc.locate_mitmdump() == str(venv_mitmdump)
+
+
+def test_macos_launcher_command_script_lf_and_syntax() -> None:
+    """验证 macOS 启动脚本 点我启动助手.command 存在、使用 LF 换行且无 BOM。"""
+    launcher = Path(__file__).resolve().parent.parent / "点我启动助手.command"
+    assert launcher.is_file()
+    raw = launcher.read_bytes()
+    assert raw.startswith(b"#!/usr/bin/env bash\n")
+    assert b"\r\n" not in raw
+    text = raw.decode("utf-8")
+    assert "/opt/homebrew/bin" in text
+    assert "-m venv .venv" in text
+    assert "-m src.main" in text
+
+
+
 
 
 

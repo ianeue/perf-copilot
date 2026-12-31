@@ -30,6 +30,7 @@ from src.api_client import UnsafeEndpointError, assert_safe_draft_endpoint
 from src.config import (
     AppConfig,
     EndpointConfig,
+    clean_path_input,
     mask_secret,
     reload_secrets,
     save_config,
@@ -371,10 +372,7 @@ def build_attendance_endpoint_from_capture(req: CapturedRequest) -> EndpointConf
 
 
 def _clean_path_input(raw: str) -> str:
-    s = raw.strip()
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
-        s = s[1:-1].strip()
-    return s
+    return clean_path_input(raw)
 
 
 def import_capture_interactive(
