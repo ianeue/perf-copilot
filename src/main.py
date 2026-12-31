@@ -70,13 +70,30 @@ from src.prompt_builder import (
 )
 from src.setup_wizard import (
     configure_api_and_login_interactive,
+    configure_wecom_smartsheet_interactive,
     run_ai_provider_menu,
     run_initial_setup_wizard,
     run_settings_menu,
 )
 from src.task_progress import TaskChecklist
+from src.wecom_smartsheet import (
+    WecomApiError,
+    WecomUnsafeOperationError,
+    WecomValidationError,
+    WecomWebhookClient,
+    build_add_records_request_body,
+    filter_unsynced_entries,
+    find_worklog_draft_files,
+    load_sync_state,
+    load_worklog_draft,
+    mask_webhook_url,
+    push_worklog_entries,
+    resolve_worklog_draft_path,
+    validate_entries_for_wecom,
+)
 from src.worklog import (
     WorklogDraft,
+    WorklogEntry,
     generate_worklog_draft,
     save_worklog_artifacts,
 )
@@ -351,6 +368,102 @@ def _month_to_dates(month: str) -> tuple[date, date]:
     return date(year, mon, 1), date(year, mon, last_day)
 
 
+def _prompt_push_worklog_after_generate(
+    config: AppConfig,
+    console: Console,
+    draft: WorklogDraft,
+    artifacts: dict[str, Path],
+    *,
+    wecom_client: WecomWebhookClient | None = None,
+) -> None:
+    """生成工作日志并展示预览后，顺手询问是否立即推送到企业微信「工作日志表」（与绩效存草稿体验对齐）。"""
+    json_path = artifacts.get("json")
+    if json_path is None:
+        return
+    draft_dir = json_path.parent
+
+    if not config.wecom_secrets.has_webhook_url():
+        if not Confirm.ask(
+            "尚未配置企微 Webhook 地址，是否现在配置并推送到「工作日志表」？",
+            default=False,
+        ):
+            console.print("[dim]已保留本地文件（稍后可在菜单 [4] 推送到企微工作日志表）。[/dim]")
+            return
+        configure_wecom_smartsheet_interactive(console, config)
+        if not config.wecom_secrets.has_webhook_url():
+            return
+
+    state = load_sync_state(draft_dir)
+    pending_all, skipped_all = filter_unsynced_entries(draft.entries, state)
+    if not pending_all:
+        console.print("[dim]本次生成的日志条目均已同步到企微工作日志表，无需重复推送。[/dim]")
+        return
+
+    val_errors = validate_entries_for_wecom(pending_all, config)
+    if val_errors:
+        console.print(
+            Panel(
+                "\n".join(f"• {e}" for e in val_errors),
+                title="企微推送前置校验未通过（本地 Excel 已正常生成）",
+                border_style="yellow",
+            )
+        )
+        return
+
+    preview_res = push_worklog_entries(
+        draft,
+        draft_dir,
+        config,
+        client=wecom_client,
+        selected_entries=pending_all,
+        dry_run=True,
+    )
+
+    skip_hint = f"（已自动跳过 {len(skipped_all)} 条已同步）" if skipped_all else ""
+    console.print(
+        Panel(
+            "即将通过企业微信智能表格 Webhook 执行：[bold yellow]仅新增记录（add_records，绝不修改/删除已有行）[/bold yellow]\n"
+            f"本次待推送：[bold green]{len(pending_all)}[/bold green] 条{skip_hint}  |  "
+            f"Webhook：[cyan]{mask_webhook_url(config.wecom_secrets.webhook_url)}[/cyan]\n"
+            f"请先核对上方表格或完整文件：[underline]{artifacts.get('xlsx', json_path)}[/underline]",
+            title="安全确认（核对无误后可直接推送到企微「工作日志表」）",
+            border_style="yellow",
+        )
+    )
+    answer = (
+        console.input(
+            f"[bold yellow]确认推送？输入 y 推送全部 {len(pending_all)} 条 / 输入 1 先试写第 1 条 / 直接回车跳过: [/bold yellow]"
+        )
+        .strip()
+        .lower()
+    )
+    if answer not in ("y", "1"):
+        console.print("[dim]已跳过推送，本地草稿与 Excel 已保留（稍后仍可在菜单 [4] 推送）。[/dim]")
+        return
+
+    chosen = pending_all[:1] if answer == "1" else pending_all
+    try:
+        with console.status("[cyan]正在通过 Webhook 写入企业微信「工作日志表」...[/cyan]") as status_ui:
+            res = push_worklog_entries(
+                draft,
+                draft_dir,
+                config,
+                client=wecom_client,
+                selected_entries=chosen,
+                dry_run=False,
+                confirmed=True,
+                progress_callback=lambda msg: status_ui.update(f"[cyan]{msg}[/cyan]"),
+            )
+    except (WecomUnsafeOperationError, WecomApiError, WecomValidationError, PermissionError, ValueError) as exc:
+        console.print(Panel(str(exc), title="企微写入失败（本地草稿已保留）", border_style="red"))
+        return
+
+    shown_ids = ", ".join(res.returned_record_ids[:5])
+    more = f" 等共 {len(res.returned_record_ids)} 条" if len(res.returned_record_ids) > 5 else ""
+    id_line = f"\n[dim]返回 record_id：{shown_ids}{more} | 预览：{preview_res.preview_path}[/dim]" if shown_ids else ""
+    console.print(f"[bold green]✓ {res.message}[/bold green]{id_line}")
+
+
 def run_worklog_flow(
     config: AppConfig,
     api_client: PerfApiClient,
@@ -364,10 +477,12 @@ def run_worklog_flow(
     role_override: WorklogRole | None = None,
     zentao_file: Path | None = None,
     zentao_user: str = "",
+    dry_run: bool = False,
+    offer_wecom_push: bool = False,
     ai_runner: BaseCliRunner | None = None,
     provider_override: AiProvider | None = None,
 ) -> WorklogDraft:
-    """执行「每日工作日志补写/生成」完整流程（实时任务清单 + 本地导出 .xlsx / .md / .tsv / .json）。"""
+    """执行「每日工作日志补写/生成」完整流程（实时任务清单 + 本地导出 + 可选核对后一键推送企微）。"""
     console.rule(
         f"[bold green]开始生成每日工作日志（{start_date.isoformat()} ～ {end_date.isoformat()}）[/bold green]"
     )
@@ -420,7 +535,209 @@ def run_worklog_flow(
         return draft
 
     _print_worklog_summary(console, draft, artifacts)
+    if dry_run:
+        console.print("[bold blue]ℹ Dry-Run 模式：仅生成本地工作日志，已跳过推送企微「工作日志表」。[/bold blue]")
+        return draft
+    if offer_wecom_push:
+        _prompt_push_worklog_after_generate(config, console, draft, artifacts)
     return draft
+
+
+def _confirm_wecom_add_records(
+    console: Console,
+    *,
+    webhook_masked: str,
+    count: int,
+    preview_path: Path,
+    sample_json: str = "",
+) -> bool:
+    """调用企微 Webhook 新增记录前强二次确认：必须输入 y 才返回 True。"""
+    body_lines = [
+        "即将通过企业微信智能表格 Webhook 执行：[bold yellow]仅新增记录（add_records，绝不修改/删除已有行）[/bold yellow]",
+        f"目标 Webhook：[cyan]{webhook_masked}[/cyan]",
+        f"本次写入条数：[bold green]{count}[/bold green] 条  |  完整请求体预览：[underline]{preview_path}[/underline]",
+    ]
+    console.print(Panel("\n".join(body_lines), title="安全确认（输入 y 才执行新增记录）", border_style="yellow"))
+    if sample_json:
+        console.print(Panel(sample_json, title="即将发送的请求 JSON 示例（第 1 条）", border_style="dim"))
+    answer = console.input("[bold yellow]确认新增到企业微信「工作日志表」？请输入 y 确认（其他任意键取消）: [/bold yellow]").strip().lower()
+    return answer == "y"
+
+
+def run_wecom_push_flow(
+    config: AppConfig,
+    console: Console,
+    *,
+    draft_path: Path,
+    dry_run: bool = False,
+    limit: int | None = None,
+    interactive: bool = False,
+) -> int:
+    """将本地工作日志 JSON 草稿通过 Webhook 推送到企业微信「工作日志表」（仅 add_records，支持单条试写与 Dry-Run）。"""
+    try:
+        draft = load_worklog_draft(draft_path)
+    except Exception as exc:
+        console.print(Panel(f"加载工作日志草稿失败：{exc}", title="推送失败", border_style="red"))
+        return 1
+
+    draft_dir = draft_path.parent
+    wcfg = config.worklog.wecom
+
+    if interactive and (not config.wecom_secrets.is_ready() or not wcfg.project_record_map):
+        console.print("[yellow]检测到企微 Webhook / 账号 / 项目映射尚未配置完整，先为你补齐：[/yellow]")
+        configure_wecom_smartsheet_interactive(console, config)
+
+    webhook_masked = mask_webhook_url(config.wecom_secrets.webhook_url)
+    state = load_sync_state(draft_dir)
+    pending_all, skipped_all = filter_unsynced_entries(draft.entries, state)
+
+    console.rule(f"[bold green]推送工作日志到企业微信「工作日志表」（{draft.period_label}）[/bold green]")
+    console.print(
+        Panel(
+            f"[bold]草稿文件[/bold]：{draft_path}\n"
+            f"[bold]总记录数[/bold]：{len(draft.entries)} 条  |  "
+            f"[bold green]待同步[/bold green]：{len(pending_all)} 条  |  "
+            f"[dim]已同步自动跳过[/dim]：{len(skipped_all)} 条\n"
+            f"[bold]Webhook[/bold]：[cyan]{webhook_masked}[/cyan]",
+            border_style="green",
+        )
+    )
+
+    if not pending_all:
+        console.print("[yellow]该周期所有工作日志均已同步到企微工作日志表（已记录在 wecom_sync_state.json），无需重复写入。[/yellow]")
+        return 0
+
+    table = Table(title="待同步工作日志清单", box=box.ROUNDED, show_lines=False)
+    table.add_column("#", justify="right", style="cyan", no_wrap=True)
+    table.add_column("slot_id", style="dim", no_wrap=True)
+    table.add_column("项目", style="bold", no_wrap=True)
+    table.add_column("起止时间", no_wrap=True)
+    table.add_column("拆解任务摘要")
+    for idx, e in enumerate(pending_all[:30], start=1):
+        span = f"{e.start_time.split(' ')[-1]}-{e.end_time.split(' ')[-1]}"
+        task_short = e.task.replace("\n", " / ")
+        if len(task_short) > 68:
+            task_short = task_short[:65] + "..."
+        table.add_row(str(idx), e.slot_id, e.project, f"{e.work_date} {span}", task_short)
+    console.print(table)
+    if len(pending_all) > 30:
+        console.print(f"[dim]... 共 {len(pending_all)} 条待同步记录，终端仅预览前 30 条。[/dim]")
+
+    selected_entries: list[WorklogEntry] = list(pending_all)
+    effective_dry_run = dry_run
+
+    if interactive:
+        console.print()
+        console.print("  [bold cyan][1][/bold cyan] Dry-Run 预览请求 JSON（仅生成本地预览文件，零网络请求）")
+        console.print("  [bold bright_green][2][/bold bright_green] 单条试写（任选 1 条预览 JSON 并确认 y 后写入，推荐首次测试）")
+        console.print(f"  [bold yellow][3][/bold yellow] 批量写入全部未同步记录（共 {len(pending_all)} 条，每批 ≤ {wcfg.batch_size} 条）")
+        console.print("  [dim][0] 取消返回[/dim]")
+
+        mode_pick = Prompt.ask("请选择写入模式", choices=["1", "2", "3", "0"], default="2")
+        if mode_pick == "0":
+            return 0
+        if mode_pick == "1":
+            effective_dry_run = True
+        elif mode_pick == "2":
+            effective_dry_run = False
+            raw_idx = Prompt.ask(
+                f"请输入要试写的记录序号（1-{len(pending_all)}）",
+                default="1",
+            ).strip()
+            if not raw_idx.isdigit() or not (1 <= int(raw_idx) <= len(pending_all)):
+                console.print("[red]序号无效，已取消。[/red]")
+                return 1
+            selected_entries = [pending_all[int(raw_idx) - 1]]
+        elif mode_pick == "3":
+            effective_dry_run = False
+    else:
+        if limit is not None and limit > 0:
+            selected_entries = pending_all[:limit]
+
+    val_errors = validate_entries_for_wecom(selected_entries, config)
+    if val_errors:
+        console.print(Panel("\n".join(f"• {e}" for e in val_errors), title="本地校验未通过（未发请求）", border_style="red"))
+        return 1
+
+    try:
+        preview_res = push_worklog_entries(
+            draft,
+            draft_dir,
+            config,
+            selected_entries=selected_entries,
+            dry_run=True,
+        )
+    except (WecomValidationError, ValueError) as exc:
+        console.print(Panel(str(exc), title="请求体构建失败", border_style="red"))
+        return 1
+
+    sample_body, sample_readable = build_add_records_request_body(
+        selected_entries[:1],
+        config,
+    )
+    sample_json = json.dumps(
+        {
+            "request_body": sample_body,
+            "readable_fields": sample_readable[0]["readable"] if sample_readable else {},
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+    if effective_dry_run:
+        console.print(Panel(sample_json, title="Dry-Run 请求体示例（第 1 条，未发网络请求）", border_style="blue"))
+        console.print(f"[bold blue]ℹ {preview_res.message}[/bold blue]")
+        console.print(f"[dim]完整请求体预览文件：{preview_res.preview_path}[/dim]")
+        return 0
+
+    if not config.wecom_secrets.has_webhook_url():
+        console.print(
+            Panel(
+                "尚未配置企业微信智能表格 Webhook 地址（.env 中的 WECOM_WEBHOOK_URL）。\n"
+                "请在「系统设置 → [6] 企微工作日志表配置」中粘贴 Webhook 地址。",
+                title="缺少 Webhook 地址",
+                border_style="yellow",
+            )
+        )
+        return 1
+
+    confirmed = _confirm_wecom_add_records(
+        console,
+        webhook_masked=webhook_masked,
+        count=len(selected_entries),
+        preview_path=Path(preview_res.preview_path),
+        sample_json=sample_json,
+    )
+    if not confirmed:
+        console.print("[yellow]已取消写入企微表格。本地草稿与请求预览文件已保留。[/yellow]")
+        return 0
+
+    try:
+        with console.status("[cyan]正在通过 Webhook 写入企业微信「工作日志表」...[/cyan]") as status_ui:
+            res = push_worklog_entries(
+                draft,
+                draft_dir,
+                config,
+                selected_entries=selected_entries,
+                dry_run=False,
+                confirmed=True,
+                progress_callback=lambda msg: status_ui.update(f"[cyan]{msg}[/cyan]"),
+            )
+    except (WecomUnsafeOperationError, WecomApiError, WecomValidationError, PermissionError, ValueError) as exc:
+        console.print(Panel(str(exc), title="企微写入失败", border_style="red"))
+        return 1
+
+    summary_lines = [
+        f"[bold green]✓ {res.message}[/bold green]",
+        f"• 本次提交批数：{res.batch_count} 批",
+        f"• 同步状态文件：{res.state_path}（后续批量推送会自动跳过已写记录）",
+    ]
+    if res.returned_record_ids:
+        shown_ids = ", ".join(res.returned_record_ids[:5])
+        more = f" 等共 {len(res.returned_record_ids)} 条" if len(res.returned_record_ids) > 5 else ""
+        summary_lines.append(f"• 返回 record_id：{shown_ids}{more}")
+    console.print(Panel("\n".join(summary_lines), title="企业微信工作日志表写入完成", border_style="green"))
+    return 0
 
 
 def _confirm_save_draft(
@@ -860,6 +1177,8 @@ def execute_mode(
                     role_override=role_override,
                     zentao_file=zentao_file,
                     zentao_user=zentao_user,
+                    dry_run=dry_run,
+                    offer_wecom_push=not dry_run,
                     provider_override=active_provider,
                 )
             else:
@@ -994,12 +1313,19 @@ def _run_worklog_submenu(
         )
         att_ep_ready = bool(config.api.endpoints.attendance_records.path.strip())
         att_label = "[green]已对接小程序考勤[/green]" if att_ep_ready else "[yellow]未抓包（按工作日/提交推断）[/yellow]"
+        wecom_proj_cnt = len(config.worklog.wecom.project_record_map)
+        if config.wecom_secrets.is_ready() and wecom_proj_cnt > 0:
+            wecom_label = f"[green]已就绪[/green] [dim](项目映射 {wecom_proj_cnt} 个)[/dim]"
+        elif config.wecom_secrets.is_ready():
+            wecom_label = "[yellow]缺项目映射[/yellow]"
+        else:
+            wecom_label = "[dim]未配置（首次推送时引导填写）[/dim]"
         console.print()
         console.print(
             Panel(
                 f"默认项目：[bold]{config.worklog.default_project or (config.git.repos[0].effective_project_name() if config.git.repos else 'MES')}[/bold]  |  "
                 f"岗位角色：[bold magenta]{role_display}[/bold magenta]  |  日志风格：[bold cyan]{style_label}[/bold cyan]\n"
-                f"考勤来源：{att_label}  |  禅道导出：{zt_display}",
+                f"考勤来源：{att_label}  |  禅道导出：{zt_display}  |  企微推送：{wecom_label}",
                 title="[bold bright_green]工作日志[/bold bright_green]",
                 border_style="green",
             )
@@ -1007,11 +1333,12 @@ def _run_worklog_submenu(
         console.print(f"  [bold bright_green][1][/bold bright_green] 生成整月工作日志（默认 {month}，可输入其他月份）")
         console.print("  [bold cyan][2][/bold cyan] 按自定义起止日期补写日志（支持跨月，如 2026-10-01 ～ 2026-12-31）")
         console.print(f"  [dim][3] 切换日志写作风格（当前：{style_label}）[/dim]")
-        console.print(f"  [dim][4] 切换默认岗位角色（当前：{role_label}；仓库级覆盖请在系统设置 [4]->[2] 配置）[/dim]")
-        console.print("  [dim][5] 配置禅道 Bug 导出文件 / 文件夹（测试岗位补日志强推荐）[/dim]")
+        console.print("  [bold yellow][4][/bold yellow] 推送工作日志到企微「工作日志表」（仅新增，支持 Dry-Run / 单条试写）")
+        console.print(f"  [dim][5] 切换默认岗位角色（当前：{role_label}）[/dim]")
+        console.print("  [dim][6] 配置禅道 Bug 导出文件 / 文件夹（测试可选）[/dim]")
         console.print("  [dim][0] 返回主菜单[/dim]")
 
-        sub = Prompt.ask("请选择", choices=["1", "2", "3", "4", "5", "0"], default="1")
+        sub = Prompt.ask("请选择", choices=["1", "2", "3", "4", "5", "6", "0"], default="1")
         if sub == "0":
             return
         if sub == "3":
@@ -1020,7 +1347,7 @@ def _run_worklog_submenu(
             new_label = "极简单行（12~38字）" if config.worklog.style == "concise" else "精炼短点（20~60字）"
             console.print(f"[green]✓[/green] 日志写作风格已切换为：{new_label}")
             continue
-        if sub == "4":
+        if sub == "5":
             console.print("\n[bold cyan]选择默认岗位角色[/bold cyan]")
             console.print("  [1] 研发（dev）      — 以本人代码提交为主")
             console.print("  [2] 测试（qa）       — 禅道 Bug 导出 + 用例提交 + 同仓团队研发动态")
@@ -1034,7 +1361,7 @@ def _run_worklog_submenu(
                 "（如需兼顾开发与需求，可在主菜单 [4] 系统设置 -> [2] 仓库管理 中按仓库单独设置角色）"
             )
             continue
-        if sub == "5":
+        if sub == "6":
             console.print(
                 "\n[dim]提示：可直接把禅道导出的 CSV（含无后缀 csv）/ XLSX 文件或存放多月导出的文件夹拖入下方；输入 clear 清空。[/dim]"
             )
@@ -1056,6 +1383,34 @@ def _run_worklog_submenu(
                 config.worklog.zentao_user = raw_zu
                 save_config(config)
                 console.print(f"[green]✓[/green] 已保存禅道导出路径：{raw_zt}")
+            continue
+        if sub == "4":
+            draft_files = find_worklog_draft_files(config.output_dir_path)
+            if not draft_files:
+                console.print(
+                    "[yellow]当前尚未在 output/worklog/ 中找到已生成的工作日志 JSON 草稿，请先选 [1] 或 [2] 生成日志。[/yellow]"
+                )
+                continue
+            console.print("\n[bold cyan]已生成的本地工作日志草稿：[/bold cyan]")
+            for idx, fp in enumerate(draft_files[:15], start=1):
+                console.print(f"  [{idx}] {fp.parent.name}  [dim]({fp})[/dim]")
+            raw_pick = Prompt.ask(
+                f"请选择要推送的草稿编号（1-{min(15, len(draft_files))}，或输入 q 取消）",
+                default="1",
+            ).strip()
+            if raw_pick.lower() == "q":
+                continue
+            if not raw_pick.isdigit() or not (1 <= int(raw_pick) <= min(15, len(draft_files))):
+                console.print("[red]编号无效。[/red]")
+                continue
+            chosen_draft = draft_files[int(raw_pick) - 1]
+            run_wecom_push_flow(
+                config,
+                console,
+                draft_path=chosen_draft,
+                dry_run=dry_run,
+                interactive=True,
+            )
             continue
 
         m_start, m_end = _month_to_dates(month)
@@ -1396,6 +1751,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="导入抓包导出的 .har 或 .jsonl 文件，自动识别小程序接口并提取登录态到 .env",
     )
+    parser.add_argument(
+        "--wecom-push",
+        default=None,
+        help="通过 Webhook 将已生成的工作日志草稿新增到企微「工作日志表」（传 worklog_*.json 路径或周期名如 2026-12；可配合 --dry-run / --wecom-limit 1）",
+    )
+    parser.add_argument(
+        "--wecom-limit",
+        type=int,
+        default=None,
+        help="配合 --wecom-push 使用：限制本次最多写入条数（例如 --wecom-limit 1 用于单条首测）",
+    )
     return parser
 
 
@@ -1428,6 +1794,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.import_har:
         import_capture_interactive(console, config, capture_file=Path(args.import_har).expanduser().resolve())
         return 0
+
+    if args.wecom_push:
+        try:
+            draft_path = resolve_worklog_draft_path(config.output_dir_path, args.wecom_push)
+        except FileNotFoundError as exc:
+            console.print(Panel(str(exc), title="未找到工作日志草稿", border_style="red"))
+            return 1
+        return run_wecom_push_flow(
+            config,
+            console,
+            draft_path=draft_path,
+            dry_run=args.dry_run,
+            limit=args.wecom_limit,
+            interactive=False,
+        )
 
     if args.list_authors:
         period_desc = f"{month} 全月" if args.month else "近 90 天"

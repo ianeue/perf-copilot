@@ -136,3 +136,46 @@ worklog:
   # 可选：禅道人员姓名过滤（留空时自动复用 employee_name，单人导出表会自动识别）
   zentao_user: ""
   max_days_per_ai_batch: 15
+  # 企业微信智能表格「工作日志表」Webhook 对接配置（仅允许 add_records 新增行）
+  # 在 .env 配置 WECOM_WEBHOOK_URL 与 WECOM_USER_ID 即可，无需管理员权限
+  wecom:
+    batch_size: 200
+    batch_interval_seconds: 0.5
+    fields:
+      project_field_id: "fQs2hW"
+      task_field_id: "fwsQGy"
+      start_time_field_id: "fuYBzw"
+      end_time_field_id: "fYJEgc"
+      person_field_id: "fmNv5O"
+    # 已预置「项目管理」子表有效项目的 record_id 映射（按目标与项目名称对齐，后续有新项目可直接追加）
+    project_record_map:
+      MES: "r8qPzw"
+      WMS: "rSHMmZ"
+      QMS: "rmTv24"
+      LIS: "r54skT"
+      OA系统: "rkLx8d"
+      员工管理系统: "r8kJjQ"
+      二维码系统: "r7RqFP"
+      成都诊断ERP: "rC7SsC"
+      ERP项目: "rh7weo"
+      深证诊断医疗ERP: "rh7weo"
+      斯马特ERP: "rjQLOI"
+      普利泰ERP: "rpX9u0"
+      国际ERP系统: "rNxUjr"
+      巴西ERP: "rQp7yo"
+      博士康erp: "rdGa8p"
+      销售后台、CRM: "rIeIB9"
+      销售后台管理: "rIeIB9"
+      新CRM: "reSHso"
+      其他、服务器: "rKltqo"
+      其他: "rVuswq"
+      下单系统: "rSkIW5"
+      小马医生: "rTfDld"
+      新商城: "rNwANl"
+      宠物医院: "r4kpW2"
+      信息化推动: "rp5Ixg"
+      斯马特官网: "r0CCWL"
+      德国odoo: "r1IELQ"
+      财务预算管理系统: "rEERE0"
+      售后小程序: "rpa6uN"
+      金蝶项目: "rtOb1S"

@@ -352,6 +352,27 @@ class OutputConfig(BaseModel):
     dir: str = "output"
 
 
+class WecomFieldConfig(BaseModel):
+    """企业微信智能表格「工作日志表」5 个可写列的 field_id（公式列自动跳过）。"""
+
+    project_field_id: str = "fQs2hW"
+    task_field_id: str = "fwsQGy"
+    start_time_field_id: str = "fuYBzw"
+    end_time_field_id: str = "fYJEgc"
+    person_field_id: str = "fmNv5O"
+
+
+class WecomSmartsheetConfig(BaseModel):
+    """企业微信智能表格「工作日志表」Webhook 对接配置（仅允许 add_records 新增行）。"""
+
+    timeout_seconds: int = Field(default=20, ge=5, le=120)
+    verify_ssl: bool = True
+    batch_size: int = Field(default=200, ge=1, le=500)
+    batch_interval_seconds: float = Field(default=0.5, ge=0.0, le=10.0)
+    fields: WecomFieldConfig = Field(default_factory=WecomFieldConfig)
+    project_record_map: dict[str, str] = Field(default_factory=dict)
+
+
 class WorklogConfig(BaseModel):
     """每日工作日志补写/生成配置（对齐信息技术部项目管理工作日志表）。"""
 
@@ -369,6 +390,19 @@ class WorklogConfig(BaseModel):
     zentao_file: str = ""
     zentao_user: str = ""
     max_days_per_ai_batch: int = Field(default=15, ge=5, le=40)
+    wecom: WecomSmartsheetConfig = Field(default_factory=WecomSmartsheetConfig)
+
+
+class WecomSecrets(BaseModel):
+    """企业微信智能表格 Webhook 凭证（仅从 .env / 环境变量加载，绝不写入 config.yaml）。"""
+
+    webhook_url: str = ""
+
+    def has_webhook_url(self) -> bool:
+        return bool(self.webhook_url.strip())
+
+    def is_ready(self) -> bool:
+        return self.has_webhook_url()
 
 
 class ApiSecrets(BaseModel):
@@ -419,6 +453,7 @@ class AppConfig(BaseModel):
     base_dir: Path = Field(default_factory=lambda: Path.cwd(), exclude=True)
     config_path: Path = Field(default_factory=lambda: Path.cwd() / "config.yaml", exclude=True)
     secrets: ApiSecrets = Field(default_factory=ApiSecrets, exclude=True)
+    wecom_secrets: WecomSecrets = Field(default_factory=WecomSecrets, exclude=True)
 
     @model_validator(mode="before")
     @classmethod
@@ -543,6 +578,15 @@ def _load_secrets_from_env(
     )
 
 
+def _load_wecom_secrets_from_env(env_file: Path | None = None) -> WecomSecrets:
+    """从 .env 与当前环境变量加载企业微信智能表格 Webhook 地址。"""
+    if env_file is not None and env_file.is_file():
+        load_dotenv(dotenv_path=env_file, override=False, encoding="utf-8")
+    return WecomSecrets(
+        webhook_url=os.getenv("WECOM_WEBHOOK_URL", "").strip(),
+    )
+
+
 def mask_secret(value: str) -> str:
     """对敏感凭证进行脱敏展示，绝不在终端明文打印完整密码或 Token。"""
     cleaned = value.strip()
@@ -628,10 +672,11 @@ def save_config(config: AppConfig) -> Path:
 
 
 def reload_secrets(config: AppConfig) -> ApiSecrets:
-    """重新从 .env / 环境变量刷新内存中的敏感凭证。"""
+    """重新从 .env / 环境变量刷新内存中的敏感凭证（含小程序与企微）。"""
     if config.env_file_path.is_file():
         load_dotenv(dotenv_path=config.env_file_path, override=True, encoding="utf-8")
     config.secrets = _load_secrets_from_env(None, api_config=config.api)
+    config.wecom_secrets = _load_wecom_secrets_from_env(None)
     return config.secrets
 
 
@@ -662,7 +707,9 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
 
     config = AppConfig.model_validate(raw_data)
     secrets = _load_secrets_from_env(base_dir / ".env", api_config=config.api)
+    wecom_secrets = _load_wecom_secrets_from_env(base_dir / ".env")
     config.base_dir = base_dir
     config.config_path = cfg_file
     config.secrets = secrets
+    config.wecom_secrets = wecom_secrets
     return config

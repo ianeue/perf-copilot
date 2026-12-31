@@ -47,6 +47,13 @@ from src.config import (
     validate_month_str,
 )
 from src.git_collector import GitCollector, _discover_child_git_repos, _is_git_repo
+from src.wecom_smartsheet import (
+    WecomApiError,
+    WecomUnsafeOperationError,
+    assert_safe_wecom_webhook_url,
+    mask_webhook_url,
+    parse_project_record_map_text,
+)
 
 
 def _clean_dragged_path(raw: str) -> str:
@@ -104,6 +111,7 @@ def print_config_overview(console: Console, config: AppConfig) -> None:
         f"[bold]Git HTTPS 登录[/bold]：账号={git_user or '未配置（默认用本机凭据管理器）'} | 密码={mask_secret(git_pass)}",
         f"[bold]Git 作者过滤[/bold]：{', '.join(config.git.authors) if config.git.authors else '未指定（自动读取仓库 git config）'}",
         f"[bold]考勤打卡接口[/bold]：{'[green]' + config.api.endpoints.attendance_records.path + '[/green]' if config.api.endpoints.attendance_records.path.strip() else '[dim]未抓包对接（日志将按工作日/提交时间推断，可在主菜单 [3] 小程序登录与抓包接入）[/dim]'}",
+        f"[bold]企微工作日志表[/bold]：Webhook={mask_webhook_url(config.wecom_secrets.webhook_url)} | 已映射项目 {len(config.worklog.wecom.project_record_map)} 个",
         f"[bold]工作日志角色[/bold]：{WORKLOG_ROLE_LABELS.get(config.worklog.role, config.worklog.role)} | 禅道导出：{config.worklog.zentao_file or '未配置'}",
         f"[bold]已配置仓库数[/bold]：{len(config.git.repos)} 个",
     ]
@@ -261,6 +269,7 @@ def _prompt_add_local_repo(console: Console, config: AppConfig) -> RepoConfig | 
             type="local",
             name=name,
             project_name=project_name,
+            role="inherit",
             path=cleaned,
             scan_all_branches=scan_all,
             auto_fetch=auto_fetch,
@@ -298,6 +307,7 @@ def _prompt_add_remote_repo(console: Console, config: AppConfig) -> RepoConfig |
                 type="remote",
                 name=name or default_name,
                 project_name=project_name,
+                role="inherit",
                 url=raw_url,
                 scan_all_branches=True,
                 ssl_verify=ssl_verify,
@@ -552,6 +562,85 @@ def configure_api_and_login_interactive(console: Console, config: AppConfig) -> 
     console.print(f"[green]✓[/green] 小程序真实接口配置与登录凭证已安全保存至 {config.env_file_path.name}")
 
 
+def import_wecom_project_map_interactive(console: Console, config: AppConfig) -> None:
+    """粘贴大圆输出的「项目管理」record_id 映射（YAML/JSON/Markdown 表格均可）并保存到 config.yaml。"""
+    wcfg = config.worklog.wecom
+    if wcfg.project_record_map:
+        table = Table(title=f"当前已保存的项目映射（{len(wcfg.project_record_map)} 项）", box=box.ROUNDED)
+        table.add_column("项目名 / 别名", style="bold green")
+        table.add_column("record_id", style="cyan")
+        for k, v in sorted(wcfg.project_record_map.items()):
+            table.add_row(k, v)
+        console.print(table)
+
+    console.print(
+        "[dim]请粘贴大圆给的「项目名: record_id」映射（支持 YAML / JSON / 表格；粘完按空行回车保存，直接回车跳过）：[/dim]"
+    )
+    lines: list[str] = []
+    while True:
+        try:
+            line = input()
+        except EOFError:
+            break
+        if not line.strip():
+            if not lines:
+                return
+            break
+        lines.append(line)
+
+    parsed = parse_project_record_map_text("\n".join(lines))
+    if not parsed:
+        console.print("[yellow]未识别出有效的 `项目名: record_id` 映射，请检查格式后重试。[/yellow]")
+        return
+
+    wcfg.project_record_map.update(parsed)
+    save_config(config)
+    console.print(f"[green]✓[/green] 已解析并保存 {len(parsed)} 项项目映射到 {config.config_path.name}。")
+
+
+def configure_wecom_smartsheet_interactive(console: Console, config: AppConfig) -> None:
+    """配置企业微信工作日志表 Webhook（仅需 Webhook 地址；人员列自动使用工作日志姓名）。"""
+    ws = config.wecom_secrets
+    wcfg = config.worklog.wecom
+
+    console.print()
+    console.print(
+        Panel(
+            "说明（免管理员，写操作仅允许 add_records 新增行，人员列自动用工作日志姓名写入）：\n"
+            "1. [bold]Webhook 地址[/bold]：表格左侧「工作日志表」`...` →「接收外部数据」复制（仅存本地 .env）\n"
+            "2. [bold]项目 record_id 映射[/bold]：已预置公司全部有效项目，后续有新项目可随时追加",
+            title="[bold green]企微工作日志表配置[/bold green]",
+            border_style="green",
+        )
+    )
+    console.print(
+        f"[dim]当前：Webhook={mask_webhook_url(ws.webhook_url)} | 已映射项目 {len(wcfg.project_record_map)} 个[/dim]"
+    )
+
+    while True:
+        raw_wh = Prompt.ask(
+            "1) Webhook 地址（不回显；回车保留当前）",
+            password=True,
+            default="",
+        ).strip()
+        if not raw_wh:
+            break
+        try:
+            assert_safe_wecom_webhook_url(raw_wh)
+            update_env_file(config.env_file_path, {"WECOM_WEBHOOK_URL": raw_wh})
+            reload_secrets(config)
+            console.print(f"[green]✓[/green] Webhook 地址已安全保存至 {config.env_file_path.name}")
+            break
+        except (WecomUnsafeOperationError, WecomApiError) as exc:
+            console.print(f"[red]{exc}[/red]")
+
+    if Confirm.ask(
+        "2) 是否现在粘贴/更新项目 record_id 映射？",
+        default=not bool(wcfg.project_record_map),
+    ):
+        import_wecom_project_map_interactive(console, config)
+
+
 # ============================================================
 # 完整首次初始化向导 & 日常配置管理子菜单
 # ============================================================
@@ -800,12 +889,13 @@ def run_settings_menu(
         console.print(
             f"  [5] AI CLI 引擎管理（当前：{ai_status.label} · {ai_state}）"
         )
-        console.print("  [6] 重新运行首次初始化向导")
+        console.print("  [6] 企微工作日志表配置（Webhook 地址 / 项目映射）")
+        console.print("  [7] 重新运行首次初始化向导")
         console.print("  [0] 返回主菜单")
 
         sub = Prompt.ask(
             "请选择",
-            choices=["1", "2", "3", "4", "5", "6", "0"],
+            choices=["1", "2", "3", "4", "5", "6", "7", "0"],
             default="0",
         )
         if sub == "0":
@@ -838,5 +928,7 @@ def run_settings_menu(
         elif sub == "5":
             run_ai_provider_menu(console, config)
         elif sub == "6":
+            configure_wecom_smartsheet_interactive(console, config)
+        elif sub == "7":
             run_initial_setup_wizard(console, config)
             api_mode = config.mode
