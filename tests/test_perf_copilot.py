@@ -885,6 +885,7 @@ def test_first_run_setup_wizard_persists_config_and_env_without_leaking_secrets(
             "MES",                            # 所属工作日志项目名称
             "0",                              # 完成仓库配置
             "1",                              # 勾选自动探测到的第 1 位作者（张三）
+            "张三",                           # 个人真实中文姓名（用于工作日志与企微表格）
             "3",                              # 选择 AI 引擎：Codex CLI
             "2",                              # 选择 Real 真实小程序后端
             "https://perf.company.internal",  # Base URL

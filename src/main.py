@@ -71,6 +71,7 @@ from src.prompt_builder import (
 )
 from src.setup_wizard import (
     configure_api_and_login_interactive,
+    configure_employee_name_interactive,
     configure_wecom_smartsheet_interactive,
     run_ai_provider_menu,
     run_initial_setup_wizard,
@@ -332,6 +333,7 @@ def _print_worklog_summary(
     )
 
     table = Table(box=box.ROUNDED, show_lines=True)
+    table.add_column("人员", style="bold magenta", no_wrap=True)
     table.add_column("日期", style="cyan", no_wrap=True)
     table.add_column("项目", style="bold", no_wrap=True)
     table.add_column("起止时间", no_wrap=True)
@@ -347,6 +349,7 @@ def _print_worklog_summary(
     }
     preview_limit = 25
     for e in draft.entries[:preview_limit]:
+        person_disp = (e.person or draft.employee_name or "").strip() or "[yellow]未设置[/yellow]"
         time_span = f"{e.start_time.split(' ')[-1]}-{e.end_time.split(' ')[-1]}"
         if e.is_overtime:
             time_span += " [yellow](加班)[/yellow]"
@@ -354,7 +357,7 @@ def _print_worklog_summary(
         compact_task = e.task.replace("\n", " / ")
         if len(compact_task) > 76:
             compact_task = compact_task[:73] + "..."
-        table.add_row(f"{e.work_date} {e.weekday}", e.project, time_span, src_badge, compact_task)
+        table.add_row(person_disp, f"{e.work_date} {e.weekday}", e.project, time_span, src_badge, compact_task)
 
     console.print(table)
     if len(draft.entries) > preview_limit:
@@ -367,6 +370,23 @@ def _month_to_dates(month: str) -> tuple[date, date]:
     year, mon = map(int, month.split("-"))
     last_day = calendar.monthrange(year, mon)[1]
     return date(year, mon, 1), date(year, mon, last_day)
+
+
+def _get_suspicious_person_warning(person_names: list[str], config: AppConfig) -> str:
+    """检测推送企微前的人员姓名是否疑似英文/拼音 Git 用户名或未配置的占位名“张三”。"""
+    configured_name = config.worklog.employee_name.strip()
+    for name in person_names:
+        cleaned = name.strip()
+        if not cleaned:
+            continue
+        if cleaned == "张三" and configured_name != "张三":
+            return "当前人员姓名为示例占位名「张三」，推送到企微表格后可能匹配不到本人，建议先修改为真实中文姓名！"
+        if not any("\u4e00" <= ch <= "\u9fff" for ch in cleaned):
+            return (
+                f"当前人员姓名「{cleaned}」不含中文（疑似 Git 英文/拼音用户名），"
+                "企微「工作日志表」人员列需要通讯录真实中文姓名，建议先修改后再推送！"
+            )
+    return ""
 
 
 def _prompt_push_worklog_after_generate(
@@ -390,9 +410,16 @@ def _prompt_push_worklog_after_generate(
         ):
             console.print("[dim]已保留本地文件（稍后可在菜单 [4] 推送到企微工作日志表）。[/dim]")
             return
+        prev_emp_name = config.worklog.employee_name.strip()
         configure_wecom_smartsheet_interactive(console, config)
         if not config.wecom_secrets.has_webhook_url():
             return
+        new_emp_name = config.worklog.employee_name.strip()
+        if new_emp_name and new_emp_name != prev_emp_name:
+            draft.employee_name = new_emp_name
+            for e in draft.entries:
+                e.person = new_emp_name
+            save_worklog_artifacts(config.output_dir_path, draft)
 
     state = load_sync_state(draft_dir)
     pending_all, skipped_all = filter_unsynced_entries(draft.entries, state)
@@ -411,36 +438,64 @@ def _prompt_push_worklog_after_generate(
         )
         return
 
-    preview_res = push_worklog_entries(
-        draft,
-        draft_dir,
-        config,
-        client=wecom_client,
-        selected_entries=pending_all,
-        dry_run=True,
-    )
+    while True:
+        preview_res = push_worklog_entries(
+            draft,
+            draft_dir,
+            config,
+            client=wecom_client,
+            selected_entries=pending_all,
+            dry_run=True,
+        )
 
-    skip_hint = f"（已自动跳过 {len(skipped_all)} 条已同步）" if skipped_all else ""
-    console.print(
-        Panel(
-            "即将通过企业微信智能表格 Webhook 执行：[bold yellow]仅新增记录（add_records，绝不修改/删除已有行）[/bold yellow]\n"
-            f"本次待推送：[bold green]{len(pending_all)}[/bold green] 条{skip_hint}  |  "
-            f"Webhook：[cyan]{mask_webhook_url(config.wecom_secrets.webhook_url)}[/cyan]\n"
-            f"请先核对上方表格或完整文件：[underline]{artifacts.get('xlsx', json_path)}[/underline]",
-            title="安全确认（核对无误后可直接推送到企微「工作日志表」）",
-            border_style="yellow",
+        skip_hint = f"（已自动跳过 {len(skipped_all)} 条已同步）" if skipped_all else ""
+        persons = list(
+            dict.fromkeys(
+                (e.person or config.worklog.employee_name or draft.employee_name or "").strip()
+                for e in pending_all
+                if (e.person or config.worklog.employee_name or draft.employee_name or "").strip()
+            )
         )
-    )
-    answer = (
-        console.input(
-            f"[bold yellow]确认推送？输入 y 推送全部 {len(pending_all)} 条 / 输入 1 先试写第 1 条 / 直接回车跳过: [/bold yellow]"
+        person_disp = " / ".join(persons) if persons else "[yellow]未设置[/yellow]"
+        warn_msg = _get_suspicious_person_warning(persons, config)
+        warn_line = f"\n[bold red]⚠ {warn_msg}[/bold red]" if warn_msg else ""
+
+        console.print(
+            Panel(
+                "即将通过企业微信智能表格 Webhook 执行：[bold yellow]仅新增记录（add_records，绝不修改/删除已有行）[/bold yellow]\n"
+                f"写入人员：[bold magenta]{person_disp}[/bold magenta]  |  "
+                f"本次待推送：[bold green]{len(pending_all)}[/bold green] 条{skip_hint}  |  "
+                f"Webhook：[cyan]{mask_webhook_url(config.wecom_secrets.webhook_url)}[/cyan]\n"
+                f"请先核对上方表格或完整文件：[underline]{artifacts.get('xlsx', json_path)}[/underline]{warn_line}",
+                title="安全确认（核对无误后可直接推送到企微「工作日志表」）",
+                border_style="yellow",
+            )
         )
-        .strip()
-        .lower()
-    )
-    if answer not in ("y", "1"):
-        console.print("[dim]已跳过推送，本地草稿与 Excel 已保留（稍后仍可在菜单 [4] 推送）。[/dim]")
-        return
+        answer = (
+            console.input(
+                f"[bold yellow]确认推送？输入 y 推送全部 {len(pending_all)} 条 / 输入 1 先试写第 1 条 / 输入 n 修改姓名 / 直接回车跳过: [/bold yellow]"
+            )
+            .strip()
+            .lower()
+        )
+        if answer == "n":
+            new_person = Prompt.ask(
+                "请输入企微通讯录中的真实中文姓名",
+                default=config.worklog.employee_name.strip(),
+            ).strip()
+            if new_person:
+                draft.employee_name = new_person
+                for e in draft.entries:
+                    e.person = new_person
+                config.worklog.employee_name = new_person
+                save_config(config)
+                artifacts.update(save_worklog_artifacts(config.output_dir_path, draft))
+                console.print(f"[green]✓[/green] 已将本次草稿与默认配置人员更新为：[bold magenta]{new_person}[/bold magenta]")
+            continue
+        if answer not in ("y", "1"):
+            console.print("[dim]已跳过推送，本地草稿与 Excel 已保留（稍后仍可在菜单 [4] 推送）。[/dim]")
+            return
+        break
 
     chosen = pending_all[:1] if answer == "1" else pending_all
     try:
@@ -550,14 +605,21 @@ def _confirm_wecom_add_records(
     webhook_masked: str,
     count: int,
     preview_path: Path,
+    person_label: str = "",
     sample_json: str = "",
 ) -> bool:
     """调用企微 Webhook 新增记录前强二次确认：必须输入 y 才返回 True。"""
     body_lines = [
         "即将通过企业微信智能表格 Webhook 执行：[bold yellow]仅新增记录（add_records，绝不修改/删除已有行）[/bold yellow]",
-        f"目标 Webhook：[cyan]{webhook_masked}[/cyan]",
-        f"本次写入条数：[bold green]{count}[/bold green] 条  |  完整请求体预览：[underline]{preview_path}[/underline]",
     ]
+    if person_label:
+        body_lines.append(f"写入人员：[bold magenta]{person_label}[/bold magenta]")
+    body_lines.extend(
+        [
+            f"目标 Webhook：[cyan]{webhook_masked}[/cyan]",
+            f"本次写入条数：[bold green]{count}[/bold green] 条  |  完整请求体预览：[underline]{preview_path}[/underline]",
+        ]
+    )
     console.print(Panel("\n".join(body_lines), title="安全确认（输入 y 才执行新增记录）", border_style="yellow"))
     if sample_json:
         console.print(Panel(sample_json, title="即将发送的请求 JSON 示例（第 1 条）", border_style="dim"))
@@ -592,65 +654,137 @@ def run_wecom_push_flow(
     state = load_sync_state(draft_dir)
     pending_all, skipped_all = filter_unsynced_entries(draft.entries, state)
 
-    console.rule(f"[bold green]推送工作日志到企业微信「工作日志表」（{draft.period_label}）[/bold green]")
-    console.print(
-        Panel(
-            f"[bold]草稿文件[/bold]：{draft_path}\n"
-            f"[bold]总记录数[/bold]：{len(draft.entries)} 条  |  "
-            f"[bold green]待同步[/bold green]：{len(pending_all)} 条  |  "
-            f"[dim]已同步自动跳过[/dim]：{len(skipped_all)} 条\n"
-            f"[bold]Webhook[/bold]：[cyan]{webhook_masked}[/cyan]",
-            border_style="green",
+    def _collect_persons(entries: list[WorklogEntry]) -> str:
+        names = list(
+            dict.fromkeys(
+                (e.person or config.worklog.employee_name or draft.employee_name or "").strip()
+                for e in entries
+                if (e.person or config.worklog.employee_name or draft.employee_name or "").strip()
+            )
         )
-    )
+        return " / ".join(names) if names else "未设置"
+
+    def _render_wecom_pending_overview() -> None:
+        persons_list = list(
+            dict.fromkeys(
+                (e.person or config.worklog.employee_name or draft.employee_name or "").strip()
+                for e in (pending_all or draft.entries)
+                if (e.person or config.worklog.employee_name or draft.employee_name or "").strip()
+            )
+        )
+        person_disp = " / ".join(persons_list) if persons_list else "未设置"
+        warn_msg = _get_suspicious_person_warning(persons_list, config)
+        warn_line = f"\n[bold red]⚠ {warn_msg}[/bold red]" if warn_msg else ""
+        console.rule(f"[bold green]推送工作日志到企业微信「工作日志表」（{draft.period_label}）[/bold green]")
+        console.print(
+            Panel(
+                f"[bold]写入人员[/bold]：[bold magenta]{person_disp}[/bold magenta]  |  "
+                f"[bold]总记录数[/bold]：{len(draft.entries)} 条  |  "
+                f"[bold green]待同步[/bold green]：{len(pending_all)} 条  |  "
+                f"[dim]已同步自动跳过[/dim]：{len(skipped_all)} 条\n"
+                f"[bold]草稿文件[/bold]：{draft_path}\n"
+                f"[bold]Webhook[/bold]：[cyan]{webhook_masked}[/cyan]{warn_line}",
+                border_style="yellow" if warn_msg else "green",
+            )
+        )
+        if not pending_all:
+            return
+        table = Table(title="待同步工作日志清单", box=box.ROUNDED, show_lines=False)
+        table.add_column("#", justify="right", style="cyan", no_wrap=True)
+        table.add_column("人员", style="bold magenta", no_wrap=True)
+        table.add_column("项目", style="bold", no_wrap=True)
+        table.add_column("起止时间", no_wrap=True)
+        table.add_column("拆解任务摘要")
+        for idx, e in enumerate(pending_all[:30], start=1):
+            p_name = (e.person or config.worklog.employee_name or draft.employee_name or "").strip() or "[yellow]未设置[/yellow]"
+            span = f"{e.start_time.split(' ')[-1]}-{e.end_time.split(' ')[-1]}"
+            task_short = e.task.replace("\n", " / ")
+            if len(task_short) > 68:
+                task_short = task_short[:65] + "..."
+            table.add_row(str(idx), p_name, e.project, f"{e.work_date} {span}", task_short)
+        console.print(table)
+        if len(pending_all) > 30:
+            console.print(f"[dim]... 共 {len(pending_all)} 条待同步记录，终端仅预览前 30 条。[/dim]")
+
+    _render_wecom_pending_overview()
 
     if not pending_all:
         console.print("[yellow]该周期所有工作日志均已同步到企微工作日志表（已记录在 wecom_sync_state.json），无需重复写入。[/yellow]")
         return 0
 
-    table = Table(title="待同步工作日志清单", box=box.ROUNDED, show_lines=False)
-    table.add_column("#", justify="right", style="cyan", no_wrap=True)
-    table.add_column("slot_id", style="dim", no_wrap=True)
-    table.add_column("项目", style="bold", no_wrap=True)
-    table.add_column("起止时间", no_wrap=True)
-    table.add_column("拆解任务摘要")
-    for idx, e in enumerate(pending_all[:30], start=1):
-        span = f"{e.start_time.split(' ')[-1]}-{e.end_time.split(' ')[-1]}"
-        task_short = e.task.replace("\n", " / ")
-        if len(task_short) > 68:
-            task_short = task_short[:65] + "..."
-        table.add_row(str(idx), e.slot_id, e.project, f"{e.work_date} {span}", task_short)
-    console.print(table)
-    if len(pending_all) > 30:
-        console.print(f"[dim]... 共 {len(pending_all)} 条待同步记录，终端仅预览前 30 条。[/dim]")
-
     selected_entries: list[WorklogEntry] = list(pending_all)
     effective_dry_run = dry_run
 
     if interactive:
-        console.print()
-        console.print("  [bold cyan][1][/bold cyan] Dry-Run 预览请求 JSON（仅生成本地预览文件，零网络请求）")
-        console.print("  [bold bright_green][2][/bold bright_green] 单条试写（任选 1 条预览 JSON 并确认 y 后写入，推荐首次测试）")
-        console.print(f"  [bold yellow][3][/bold yellow] 批量写入全部未同步记录（共 {len(pending_all)} 条，每批 ≤ {wcfg.batch_size} 条）")
-        console.print("  [dim][0] 取消返回[/dim]")
+        while True:
+            cur_person_disp = _collect_persons(pending_all)
+            console.print()
+            console.print("  [bold cyan][1][/bold cyan] Dry-Run 预览请求 JSON（仅生成本地预览文件，零网络请求）")
+            console.print("  [bold bright_green][2][/bold bright_green] 单条试写（任选 1 条预览 JSON 并确认 y 后写入，推荐首次测试）")
+            console.print(f"  [bold yellow][3][/bold yellow] 批量写入全部未同步记录（共 {len(pending_all)} 条，每批 ≤ {wcfg.batch_size} 条）")
+            console.print(f"  [bold magenta][4][/bold magenta] 修改本次写入的人员姓名（当前：{cur_person_disp}，同步更新本地草稿与配置）")
+            console.print("  [dim][0] 取消返回[/dim]")
 
-        mode_pick = Prompt.ask("请选择写入模式", choices=["1", "2", "3", "0"], default="2")
-        if mode_pick == "0":
-            return 0
-        if mode_pick == "1":
-            effective_dry_run = True
-        elif mode_pick == "2":
-            effective_dry_run = False
-            raw_idx = Prompt.ask(
-                f"请输入要试写的记录序号（1-{len(pending_all)}）",
-                default="1",
-            ).strip()
-            if not raw_idx.isdigit() or not (1 <= int(raw_idx) <= len(pending_all)):
-                console.print("[red]序号无效，已取消。[/red]")
-                return 1
-            selected_entries = [pending_all[int(raw_idx) - 1]]
-        elif mode_pick == "3":
-            effective_dry_run = False
+            mode_pick = Prompt.ask("请选择写入模式", choices=["1", "2", "3", "4", "0"], default="2")
+            if mode_pick == "0":
+                return 0
+            if mode_pick == "4":
+                new_person = Prompt.ask(
+                    "请输入企微通讯录中的真实中文姓名",
+                    default=config.worklog.employee_name or ("" if cur_person_disp == "未设置" else cur_person_disp),
+                ).strip()
+                if not new_person:
+                    console.print("[yellow]未输入姓名，保持不变。[/yellow]")
+                    continue
+                draft.employee_name = new_person
+                for e in draft.entries:
+                    e.person = new_person
+                config.worklog.employee_name = new_person
+                save_config(config)
+                save_worklog_artifacts(config.output_dir_path, draft)
+                console.print(f"[green]✓[/green] 已将本次草稿与默认配置的人员姓名更新为：[bold magenta]{new_person}[/bold magenta]")
+                _render_wecom_pending_overview()
+                continue
+            if mode_pick == "1":
+                effective_dry_run = True
+            elif mode_pick in ("2", "3"):
+                suspect_persons = list(
+                    dict.fromkeys(
+                        (e.person or config.worklog.employee_name or draft.employee_name or "").strip()
+                        for e in pending_all
+                        if (e.person or config.worklog.employee_name or draft.employee_name or "").strip()
+                    )
+                )
+                suspect_warn = _get_suspicious_person_warning(suspect_persons, config)
+                if suspect_warn and Confirm.ask(
+                    f"[yellow]{suspect_warn}[/yellow]\n是否先修改为你的真实中文姓名再推送？",
+                    default=True,
+                ):
+                    new_person = Prompt.ask(
+                        "请输入企微通讯录中的真实中文姓名",
+                        default=config.worklog.employee_name.strip(),
+                    ).strip()
+                    if new_person:
+                        draft.employee_name = new_person
+                        for e in draft.entries:
+                            e.person = new_person
+                        config.worklog.employee_name = new_person
+                        save_config(config)
+                        save_worklog_artifacts(config.output_dir_path, draft)
+                        console.print(f"[green]✓[/green] 已更新人员姓名为：[bold magenta]{new_person}[/bold magenta]")
+                        _render_wecom_pending_overview()
+
+                effective_dry_run = False
+                if mode_pick == "2":
+                    raw_idx = Prompt.ask(
+                        f"请输入要试写的记录序号（1-{len(pending_all)}）",
+                        default="1",
+                    ).strip()
+                    if not raw_idx.isdigit() or not (1 <= int(raw_idx) <= len(pending_all)):
+                        console.print("[red]序号无效，已取消。[/red]")
+                        return 1
+                    selected_entries = [pending_all[int(raw_idx) - 1]]
+            break
     else:
         if limit is not None and limit > 0:
             selected_entries = pending_all[:limit]
@@ -707,6 +841,7 @@ def run_wecom_push_flow(
         webhook_masked=webhook_masked,
         count=len(selected_entries),
         preview_path=Path(preview_res.preview_path),
+        person_label=_collect_persons(selected_entries),
         sample_json=sample_json,
     )
     if not confirmed:
@@ -1437,6 +1572,9 @@ def _run_worklog_submenu(
             except ValueError as exc:
                 console.print(f"[red]{exc}[/red]")
                 continue
+
+        if not config.worklog.employee_name.strip() and api_mode != "real":
+            configure_employee_name_interactive(console, config, is_initial=False)
 
         att_file_path: Path | None = None
         if (

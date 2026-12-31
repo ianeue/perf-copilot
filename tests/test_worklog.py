@@ -595,3 +595,115 @@ def test_two_level_interactive_menu_navigation(tmp_path: Path, monkeypatch) -> N
     rendered = console.export_text()
     for label in ("绩效管理", "工作日志", "小程序登录与抓包", "系统设置"):
         assert label in rendered
+
+
+def test_resolve_employee_name_ignores_mock_form_and_falls_back_to_git(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """验证 Mock 模式下不采用样本中的“张三”，优先取真实 Git 提交作者 / authors / 全局 git user.name。"""
+    from src.api_client import PerfForm
+    from src.git_collector import CommitRecord, GitCollectionResult, RepoGitReport
+    import src.worklog as wl
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("configured: true\nmode: mock\ngit:\n  authors: ['ian@company.com', '李四']\n", encoding="utf-8")
+    cfg = load_config(cfg_file)
+    mock_form = PerfForm(form_id="f1", month="2026-12", title="测试绩效表", employee_name="张三")
+
+    git_res = GitCollectionResult(
+        period_label="2026-12",
+        since="2026-12-01 00:00:00",
+        until="2026-12-31 23:59:59",
+        repos=[
+            RepoGitReport(
+                repo_name="MES",
+                repo_path=str(tmp_path),
+                commits=[
+                    CommitRecord(
+                        repo_name="MES",
+                        short_hash="a1",
+                        committed_at="2026-12-01 10:00:00 +0800",
+                        author_name="王五",
+                        author_email="w5@company.com",
+                        subject="feat: init",
+                    ),
+                ],
+            )
+        ],
+    )
+
+    # 1. Mock 模式下忽略 perf_forms 中的“张三”，命中 Git 提交作者
+    assert (
+        wl.resolve_employee_name(cfg, perf_forms=[mock_form], git_result=git_res, allow_perf_form_name=False)
+        == "王五"
+    )
+    # 2. Real 模式下正常使用小程序返回的真实姓名
+    assert (
+        wl.resolve_employee_name(cfg, perf_forms=[mock_form], git_result=git_res, allow_perf_form_name=True)
+        == "张三"
+    )
+    # 3. 无提交记录时跳过邮箱型 authors，命中非邮箱作者
+    assert wl.resolve_employee_name(cfg, perf_forms=[mock_form], git_result=None, allow_perf_form_name=False) == "李四"
+    # 4. 连 config.git.authors 也为空时回退全局 git user.name
+    cfg.git.authors = []
+    monkeypatch.setattr(wl, "_detect_git_global_user_name", lambda: "赵六")
+    assert wl.resolve_employee_name(cfg, perf_forms=[mock_form], git_result=None, allow_perf_form_name=False) == "赵六"
+
+    # 5. Real 模式下考勤接口返回的 Name 字段也可自动识别为真实姓名（Mock 考勤记录不采用）
+    from src.attendance import DailyAttendance
+
+    real_att = [DailyAttendance(work_date="2026-12-01", clock_in="08:35", clock_out="17:35", source="api", employee_name="李政")]
+    mock_att = [DailyAttendance(work_date="2026-12-01", clock_in="08:35", clock_out="17:35", source="mock", employee_name="张三")]
+    assert wl.resolve_employee_name(cfg, perf_forms=[], attendance_records=real_att, allow_perf_form_name=True) == "李政"
+    assert wl.resolve_employee_name(cfg, perf_forms=[], attendance_records=mock_att, allow_perf_form_name=True) == "赵六"
+
+
+def test_suspicious_wecom_person_warning(tmp_path: Path) -> None:
+    """验证企微推送前能识别英文/拼音 Git 用户名与未配置的占位名“张三”并给出提醒。"""
+    from src.main import _get_suspicious_person_warning
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("configured: true\nmode: mock\n", encoding="utf-8")
+    cfg = load_config(cfg_file)
+
+    assert "不含中文" in _get_suspicious_person_warning(["lizheng"], cfg)
+    assert "张三" in _get_suspicious_person_warning(["张三"], cfg)
+    assert _get_suspicious_person_warning(["李政"], cfg) == ""
+    # 若用户在 config.yaml 显式配置了“张三”，则不误报
+    cfg.worklog.employee_name = "张三"
+    assert _get_suspicious_person_warning(["张三"], cfg) == ""
+
+
+def test_worklog_summary_preview_shows_person_column_first(tmp_path: Path) -> None:
+    """验证工作日志生成预览表格把「人员」列放在最前面，方便核对。"""
+    from src.main import _print_worklog_summary
+    from src.worklog import WorklogDraft, WorklogEntry
+
+    draft = WorklogDraft(
+        period_label="2026-12",
+        start_date="2026-12-01",
+        end_date="2026-12-01",
+        employee_name="王五",
+        attendance_summary="本地测试",
+        entries=[
+            WorklogEntry(
+                slot_id="2026-12-01#1",
+                work_date="2026-12-01",
+                weekday="周二",
+                project="MES",
+                task="完善发料单校验",
+                start_time="2026年12月1日 08:40",
+                end_time="2026年12月1日 17:30",
+                person="王五",
+                hours=8.83,
+                days_fraction=0.368,
+            )
+        ],
+    )
+    console = Console(record=True, width=120)
+    _print_worklog_summary(console, draft, {"xlsx": tmp_path / "out.xlsx"})
+    out = console.export_text()
+    header_line = next(line for line in out.splitlines() if "人员" in line and "日期" in line and "项目" in line)
+    assert header_line.index("人员") < header_line.index("日期") < header_line.index("项目")
+    assert "王五" in out

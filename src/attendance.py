@@ -162,6 +162,19 @@ _STATUS_CANDIDATES = (
     "备注",
 )
 
+_EMPLOYEE_NAME_CANDIDATES = (
+    "employeename",
+    "employee_name",
+    "staffname",
+    "staff_name",
+    "creatername",
+    "username",
+    "user_name",
+    "name",
+    "姓名",
+    "人员",
+)
+
 
 class DailyAttendance(BaseModel):
     """单日考勤打卡记录。"""
@@ -173,6 +186,7 @@ class DailyAttendance(BaseModel):
     is_working_day: bool = True
     source: Literal["api", "file", "mock", "inferred"] = "inferred"
     note: str = ""
+    employee_name: str = ""
 
 
 class NormalizedDayTime(BaseModel):
@@ -588,6 +602,9 @@ def parse_attendance_payload(
         if not has_punch and (explicit_non_work or not status_str):
             is_working = False
 
+        raw_emp = _lookup_field(rec, _EMPLOYEE_NAME_CANDIDATES)
+        emp_name = str(raw_emp).strip() if raw_emp is not None else ""
+
         # 同日多条原始打卡流水记录时合并取最早与最晚（自动去重，单条唯一打卡按 13:00 分界）
         if iso_date in by_date:
             prev = by_date[iso_date]
@@ -605,6 +622,7 @@ def parse_attendance_payload(
                 ci_min, co_min = None, None
             is_working = prev.is_working_day or is_working
             status_str = status_str or prev.status
+            emp_name = emp_name or prev.employee_name
 
         by_date[iso_date] = DailyAttendance(
             work_date=iso_date,
@@ -613,6 +631,7 @@ def parse_attendance_payload(
             status=status_str or ("正常" if is_working else "休息"),
             is_working_day=is_working,
             source=source,
+            employee_name=emp_name,
         )
 
     return [by_date[k] for k in sorted(by_date.keys())]

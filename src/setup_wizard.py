@@ -89,6 +89,54 @@ def _detect_global_git_identity() -> list[tuple[str, str]]:
     return []
 
 
+def _contains_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def _suggest_chinese_employee_name(config: AppConfig) -> str:
+    """仅当已配置姓名或检测到含中文的 Git 作者时作为默认建议（避免拿英文/拼音当默认姓名）。"""
+    if config.worklog.employee_name.strip():
+        return config.worklog.employee_name.strip()
+    for author in config.git.authors:
+        cleaned = author.strip()
+        if cleaned and "@" not in cleaned and _contains_cjk(cleaned):
+            return cleaned
+    for name, _ in _detect_global_git_identity():
+        if name.strip() and _contains_cjk(name):
+            return name.strip()
+    return ""
+
+
+def configure_employee_name_interactive(
+    console: Console,
+    config: AppConfig,
+    *,
+    is_initial: bool = False,
+) -> str:
+    """交互式配置个人真实中文姓名（用于工作日志与企微表格「人员」列，仅需配置一次）。"""
+    suggested = _suggest_chinese_employee_name(config)
+    if is_initial:
+        console.print()
+        console.print("[bold cyan]步骤 2.5 / 4 · 设置个人中文姓名（用于工作日志与企微表格）[/bold cyan]")
+        console.print(
+            "[dim]提示：多数同事的 Git 用户名是英文/拼音，填写企微通讯录中的真实中文姓名可避免推送到「工作日志表」时人员匹配失败（仅需填一次）。[/dim]"
+        )
+    else:
+        console.print(
+            "[dim]提示：请填写你在企业微信通讯录中的真实中文姓名（将保存到 config.yaml，以后不再重复询问）。[/dim]"
+        )
+
+    raw_name = Prompt.ask(
+        "请输入你的真实中文姓名（直接回车跳过）",
+        default=suggested,
+    ).strip()
+    if raw_name and raw_name != config.worklog.employee_name.strip():
+        config.worklog.employee_name = raw_name
+        save_config(config)
+        console.print(f"[green]✓[/green] 个人姓名已保存为：[bold magenta]{raw_name}[/bold magenta]")
+    return config.worklog.employee_name.strip()
+
+
 def print_config_overview(console: Console, config: AppConfig) -> None:
     """以脱敏方式打印当前所有配置与登录状态摘要。"""
     git_user, git_pass = config.get_git_credentials("GIT_HTTP_")
@@ -612,7 +660,9 @@ def configure_wecom_smartsheet_interactive(console: Console, config: AppConfig) 
         )
     )
     console.print(
-        f"[dim]当前：Webhook={mask_webhook_url(ws.webhook_url)} | 已映射项目 {len(wcfg.project_record_map)} 个[/dim]"
+        f"[dim]当前：Webhook={mask_webhook_url(ws.webhook_url)} | "
+        f"人员姓名={config.worklog.employee_name or '未设置（默认取小程序/Git用户名）'} | "
+        f"已映射项目 {len(wcfg.project_record_map)} 个[/dim]"
     )
 
     while True:
@@ -631,8 +681,18 @@ def configure_wecom_smartsheet_interactive(console: Console, config: AppConfig) 
         except (WecomUnsafeOperationError, WecomApiError) as exc:
             console.print(f"[red]{exc}[/red]")
 
+    suggested_name = _suggest_chinese_employee_name(config)
+    raw_name = Prompt.ask(
+        "2) 企微「人员」姓名（请填企微通讯录中文姓名；回车保留当前）",
+        default=suggested_name,
+    ).strip()
+    if raw_name and raw_name != config.worklog.employee_name.strip():
+        config.worklog.employee_name = raw_name
+        save_config(config)
+        console.print(f"[green]✓[/green] 工作日志默认人员姓名已保存为：{raw_name}")
+
     if Confirm.ask(
-        "2) 是否现在粘贴/更新项目 record_id 映射？",
+        "3) 是否现在粘贴/更新项目 record_id 映射？",
         default=not bool(wcfg.project_record_map),
     ):
         import_wecom_project_map_interactive(console, config)
@@ -843,6 +903,7 @@ def run_initial_setup_wizard(console: Console, config: AppConfig) -> AppConfig:
 
     configure_repos_interactive(console, config, is_initial=True)
     configure_authors_interactive(console, config)
+    configure_employee_name_interactive(console, config, is_initial=True)
     configure_ai_provider_interactive(console, config, is_initial=True)
     configure_api_and_login_interactive(console, config)
 

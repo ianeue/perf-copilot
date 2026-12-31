@@ -19,7 +19,8 @@ from __future__ import annotations
 import csv
 import io
 import json
-from collections import defaultdict
+import subprocess
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -274,29 +275,62 @@ def format_role_summary(default_role: WorklogRole, project_roles: dict[str, Work
     return f"默认{base_label}（{' / '.join(overrides)}）"
 
 
+def _detect_git_global_user_name() -> str:
+    """读取本机全局 `git config --global --get user.name` 作为兜底人员姓名。"""
+    try:
+        res = subprocess.run(
+            ["git", "config", "--global", "--get", "user.name"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except OSError:
+        pass
+    return ""
+
+
 def resolve_employee_name(
     config: AppConfig,
     *,
     name_override: str = "",
     perf_forms: list[PerfForm] | None = None,
+    attendance_records: list[DailyAttendance] | None = None,
     zentao_result: ZentaoCollectionResult | None = None,
     git_result: GitCollectionResult | None = None,
+    allow_perf_form_name: bool = True,
 ) -> str:
     if name_override.strip():
         return name_override.strip()
     if config.worklog.employee_name.strip():
         return config.worklog.employee_name.strip()
-    for form in perf_forms or []:
-        if form.employee_name.strip():
-            return form.employee_name.strip()
+    if allow_perf_form_name:
+        for form in perf_forms or []:
+            if form.employee_name.strip():
+                return form.employee_name.strip()
+        for att in attendance_records or []:
+            if att.source in ("api", "file") and att.employee_name.strip():
+                return att.employee_name.strip()
     if zentao_result and zentao_result.matched_user.strip():
         return zentao_result.matched_user.strip()
     if git_result:
+        author_counts: Counter[str] = Counter()
         for rep in git_result.repos:
             for c in rep.commits:
-                if c.author_name.strip():
-                    return c.author_name.strip()
-    return ""
+                name = c.author_name.strip()
+                if name:
+                    author_counts[name] += 1
+        if author_counts:
+            return author_counts.most_common(1)[0][0]
+    for author in config.git.authors:
+        cleaned = author.strip()
+        if cleaned and "@" not in cleaned:
+            return cleaned
+    return _detect_git_global_user_name()
 
 
 def _is_doc_file_path(file_path: str) -> bool:
@@ -1135,6 +1169,7 @@ def generate_worklog_draft(
             checklist.skip("goals", detail="无对应月度绩效表，仅依提交/禅道与备注生成")
 
     # 3. 可选加载禅道 Bug 导出文件（支持单文件或目录，多扫前后 5 天用于上下文衔接）
+    is_mock_api = getattr(api_client, "mode_name", "") == "mock"
     effective_zentao_path = zentao_file
     if effective_zentao_path is None and config.worklog.zentao_file.strip():
         effective_zentao_path = config.resolve_path(config.worklog.zentao_file)
@@ -1144,12 +1179,17 @@ def generate_worklog_draft(
     zentao_summary = ""
     if effective_zentao_path is not None:
         _notify(f"正在解析禅道 Bug 导出记录（{effective_zentao_path.name}）...")
+        real_form_name = (
+            ""
+            if is_mock_api
+            else next((f.employee_name.strip() for f in perf_forms if f.employee_name.strip()), "")
+        )
         zt_target_user = (
             zentao_user_override.strip()
             or config.worklog.zentao_user.strip()
             or employee_name_override.strip()
             or config.worklog.employee_name.strip()
-            or next((f.employee_name.strip() for f in perf_forms if f.employee_name.strip()), "")
+            or real_form_name
         )
         zentao_result = load_zentao_events(
             effective_zentao_path,
@@ -1169,14 +1209,6 @@ def generate_worklog_draft(
         zentao_summary = (
             f"{zentao_result.source_label}（命中 {len(in_range_events)} 条事件 / 覆盖 {in_range_days} 天{user_part}）"
         )
-
-    employee_name = resolve_employee_name(
-        config,
-        name_override=employee_name_override,
-        perf_forms=perf_forms,
-        zentao_result=zentao_result,
-        git_result=git_result_with_ctx,
-    )
 
     # 4. 采集考勤打卡记录（优先文件 -> 小程序接口 -> Mock -> 回退推断，周末禅道活动也纳入推断）
     if checklist is not None:
@@ -1198,6 +1230,16 @@ def generate_worklog_draft(
         if zentao_summary:
             att_detail += f" · 禅道 {len({d for d in zentao_by_date if start_date.isoformat() <= d <= end_date.isoformat()})} 天"
         checklist.complete("attendance", detail=att_detail)
+
+    employee_name = resolve_employee_name(
+        config,
+        name_override=employee_name_override,
+        perf_forms=perf_forms,
+        attendance_records=attendance_records,
+        zentao_result=zentao_result,
+        git_result=git_result_with_ctx,
+        allow_perf_form_name=not is_mock_api,
+    )
 
     # 5. 确定性槽位排期（方案 A + 禅道/团队双轨）
     if checklist is not None:
