@@ -32,7 +32,9 @@ from src.ai_runner import (
     test_provider_connection,
 )
 from src.api_client import UnsafeEndpointError, assert_safe_draft_endpoint
+from src.attendance import export_attendance_template_xlsx
 from src.config import (
+    ATTENDANCE_SOURCE_LABELS,
     WORKLOG_ROLE_LABELS,
     AiProvider,
     AppConfig,
@@ -40,6 +42,7 @@ from src.config import (
     RepoConfig,
     RepoRole,
     clean_path_input,
+    get_current_month,
     infer_project_name_from_repo,
     mask_secret,
     reload_secrets,
@@ -148,6 +151,24 @@ def print_config_overview(console: Console, config: AppConfig) -> None:
         else f"[yellow]✗ 未安装[/yellow]（{ai_status.hint}）"
     )
     model_str = f" | 模型：{ai_cfg.model}" if ai_cfg.model.strip() else ""
+    att_src_label = ATTENDANCE_SOURCE_LABELS.get(config.worklog.attendance_source, config.worklog.attendance_source)
+    if config.worklog.attendance_source == "file":
+        att_file_str = config.worklog.attendance_file.strip() or "[yellow]未配置文件路径[/yellow]"
+        att_user_str = f" | 姓名过滤：{config.worklog.attendance_user}" if config.worklog.attendance_user.strip() else ""
+        att_overview_line = f"[bold cyan]{att_src_label}[/bold cyan]（{att_file_str}{att_user_str}）"
+    else:
+        ep_desc = (
+            f"[green]{config.api.endpoints.attendance_records.path}[/green]"
+            if config.api.endpoints.attendance_records.path.strip()
+            else "[dim]未抓包对接（日志将按工作日/提交时间推断，可在主菜单 [3] 抓包接入或切本地 Excel）[/dim]"
+        )
+        saved_local_hint = (
+            f" [dim]| 备用本地文件：{Path(config.worklog.attendance_file).name}[/dim]"
+            if config.worklog.attendance_file.strip()
+            else ""
+        )
+        att_overview_line = f"{att_src_label}（默认）· {ep_desc}{saved_local_hint}"
+
     lines = [
         f"[bold]初始化状态[/bold]：{'[green]已完成[/green]' if config.configured else '[yellow]尚未初始化[/yellow]'}",
         f"[bold]AI CLI 引擎[/bold]：{ai_status.label} {ai_badge}{model_str}",
@@ -156,7 +177,7 @@ def print_config_overview(console: Console, config: AppConfig) -> None:
         f"[bold]小程序登录态[/bold]：Token={mask_secret(config.secrets.token)} | Cookie={mask_secret(config.secrets.cookie)}",
         f"[bold]Git HTTPS 登录[/bold]：账号={git_user or '未配置（默认用本机凭据管理器）'} | 密码={mask_secret(git_pass)}",
         f"[bold]Git 作者过滤[/bold]：{', '.join(config.git.authors) if config.git.authors else '未指定（自动读取仓库 git config）'}",
-        f"[bold]考勤打卡接口[/bold]：{'[green]' + config.api.endpoints.attendance_records.path + '[/green]' if config.api.endpoints.attendance_records.path.strip() else '[dim]未抓包对接（日志将按工作日/提交时间推断，可在主菜单 [3] 小程序登录与抓包接入）[/dim]'}",
+        f"[bold]考勤打卡来源[/bold]：{att_overview_line}",
         f"[bold]企微工作日志表[/bold]：Webhook={mask_webhook_url(config.wecom_secrets.webhook_url)} | 已映射项目 {len(config.worklog.wecom.project_record_map)} 个",
         f"[bold]工作日志角色[/bold]：{WORKLOG_ROLE_LABELS.get(config.worklog.role, config.worklog.role)} | 禅道导出：{config.worklog.zentao_file or '未配置'}",
         f"[bold]已配置仓库数[/bold]：{len(config.git.repos)} 个",
@@ -696,6 +717,98 @@ def configure_wecom_smartsheet_interactive(console: Console, config: AppConfig) 
         default=not bool(wcfg.project_record_map),
     ):
         import_wecom_project_map_interactive(console, config)
+
+
+def configure_attendance_source_interactive(
+    console: Console,
+    config: AppConfig,
+    *,
+    month: str = "",
+) -> None:
+    """交互式切换考勤打卡来源（公司小程序 / 本地打卡 Excel 文件或文件夹），并支持导出空白模板。"""
+    while True:
+        cur_src = config.worklog.attendance_source
+        cur_file = config.worklog.attendance_file.strip()
+        cur_user = config.worklog.attendance_user.strip()
+        eff_user_hint = cur_user or (
+            f"自动复用 {config.worklog.employee_name}" if config.worklog.employee_name.strip() else "单人表自动识别"
+        )
+        src_badge = (
+            "[bold cyan]本地打卡文件（Excel / CSV / JSON）[/bold cyan]"
+            if cur_src == "file"
+            else "[bold green]公司小程序（默认）[/bold green]"
+        )
+        file_badge = f"[cyan]{cur_file}[/cyan]" if cur_file else "[dim]未配置[/dim]"
+
+        console.print()
+        console.print(
+            Panel(
+                f"当前考勤来源：{src_badge}\n"
+                f"本地打卡路径：{file_badge}\n"
+                f"多人姓名过滤：{eff_user_hint}\n"
+                "[dim]说明：本地文件支持 .xlsx / .csv / .json 及存放多月考勤表的文件夹；切回小程序时已填路径会自动保留。[/dim]",
+                title="[bold cyan]考勤打卡来源设置[/bold cyan]",
+                border_style="cyan",
+            )
+        )
+        console.print("  [bold green][1][/bold green] 使用公司小程序打卡数据（默认，保留已有本地文件路径）")
+        console.print("  [bold cyan][2][/bold cyan] 切换为本地打卡文件 / 文件夹（支持 .xlsx / .csv / .json）")
+        console.print(f"  [dim][3] 设置多人考勤表姓名过滤（当前：{eff_user_hint}）[/dim]")
+        console.print("  [dim][4] 导出标准空白打卡 Excel 模板（.xlsx）[/dim]")
+        console.print("  [dim][0] 返回工作日志菜单[/dim]")
+
+        pick = Prompt.ask("请选择", choices=["1", "2", "3", "4", "0"], default="0")
+        if pick == "0":
+            return
+        if pick == "1":
+            config.worklog.attendance_source = "api"
+            save_config(config)
+            keep_hint = "（原有本地文件路径已保留，随时可切回）" if cur_file else ""
+            console.print(f"[green]✓[/green] 考勤来源已切换为：[bold green]公司小程序（默认）[/bold green]{keep_hint}")
+        elif pick == "2":
+            console.print(
+                "\n[dim]提示：可直接把打卡 Excel (.xlsx) / CSV / JSON 文件或存放多月打卡表的文件夹拖入下方（输入 q 取消）。[/dim]"
+            )
+            raw_path = clean_path_input(
+                Prompt.ask("本地打卡文件或文件夹路径", default=cur_file)
+            )
+            if not raw_path or raw_path.lower() == "q":
+                continue
+            if raw_path.lower().endswith(".xls"):
+                console.print("[yellow]⚠ 暂不支持老式 .xls 二进制格式，请先用 Excel/WPS「另存为 .xlsx」后再导入。[/yellow]")
+                continue
+            resolved = config.resolve_path(raw_path)
+            if not resolved.exists():
+                console.print(f"[yellow]⚠ 路径当前不存在：{resolved}[/yellow]")
+                if not Confirm.ask("仍要保存该路径吗？（选 n 重新输入）", default=False):
+                    continue
+            config.worklog.attendance_file = raw_path
+            config.worklog.attendance_source = "file"
+            save_config(config)
+            console.print(f"[green]✓[/green] 已切换为[bold cyan]本地打卡文件[/bold cyan]模式：{raw_path}")
+        elif pick == "3":
+            console.print(
+                "[dim]提示：若本地 Excel 为部门多人汇总表，可填写本人姓名用于精准过滤；输入 clear 清空（恢复自动复用员工姓名）。[/dim]"
+            )
+            raw_u = Prompt.ask("考勤表本人姓名过滤（回车保留当前）", default=cur_user).strip()
+            if raw_u.lower() == "clear":
+                config.worklog.attendance_user = ""
+                save_config(config)
+                console.print("[green]✓[/green] 已清空独立姓名过滤（将自动复用员工姓名或单人表自动识别）。")
+            elif raw_u != cur_user:
+                config.worklog.attendance_user = raw_u
+                save_config(config)
+                console.print(f"[green]✓[/green] 已保存考勤表姓名过滤：{raw_u}")
+        elif pick == "4":
+            target_m = month.strip() or get_current_month()
+            tpl_path = config.output_dir_path / "worklog" / f"考勤打卡模板_{target_m}.xlsx"
+            export_attendance_template_xlsx(
+                tpl_path,
+                employee_name=config.worklog.employee_name,
+                month=target_m,
+            )
+            console.print(f"[bold green]✓[/bold green] 已导出标准空白打卡模板：[underline]{tpl_path}[/underline]")
+            console.print("[dim]填好真实打卡记录后，选 [2] 将该文件拖入即可切换为本地打卡模式。[/dim]")
 
 
 # ============================================================

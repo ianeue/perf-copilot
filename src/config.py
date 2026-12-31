@@ -136,12 +136,18 @@ def get_month_date_range(month: str) -> tuple[str, str]:
 
 WorklogRole = Literal["dev", "qa", "pm"]
 RepoRole = Literal["inherit", "dev", "qa", "pm"]
+AttendanceSource = Literal["api", "file"]
 
 WORKLOG_ROLE_LABELS: dict[str, str] = {
     "dev": "研发",
     "qa": "测试",
     "pm": "产品/需求",
     "inherit": "继承全局",
+}
+
+ATTENDANCE_SOURCE_LABELS: dict[str, str] = {
+    "api": "公司小程序",
+    "file": "本地打卡文件",
 }
 
 
@@ -408,11 +414,25 @@ class WorklogConfig(BaseModel):
     overtime_round_minutes: int = Field(default=30, ge=5, le=60)
     split_strategy: Literal["by_day_project", "single_per_day"] = "by_day_project"
     style: Literal["concise", "balanced"] = "concise"
+    attendance_source: AttendanceSource = "api"
     attendance_file: str = ""
+    attendance_user: str = ""
     zentao_file: str = ""
     zentao_user: str = ""
     max_days_per_ai_batch: int = Field(default=15, ge=5, le=40)
     wecom: WecomSmartsheetConfig = Field(default_factory=WecomSmartsheetConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_attendance_source(cls, data: object) -> object:
+        """向后兼容旧版仅配置了 attendance_file 但未写 attendance_source 的 config.yaml。"""
+        if not isinstance(data, dict):
+            return data
+        if "attendance_source" not in data and str(data.get("attendance_file", "") or "").strip():
+            copied = dict(data)
+            copied["attendance_source"] = "file"
+            return copied
+        return data
 
 
 class WecomSecrets(BaseModel):

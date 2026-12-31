@@ -707,3 +707,363 @@ def test_worklog_summary_preview_shows_person_column_first(tmp_path: Path) -> No
     header_line = next(line for line in out.splitlines() if "人员" in line and "日期" in line and "项目" in line)
     assert header_line.index("人员") < header_line.index("日期") < header_line.index("项目")
     assert "王五" in out
+
+
+# ============================================================
+# 5. 双模式考勤来源（小程序默认 / 手动切本地 Excel）与多结构解析
+# ============================================================
+
+
+def _write_raw_xlsx(path: Path, sheets: list[tuple[str, list[list[object]]]]) -> Path:
+    """测试辅助：生成带自定义原始行（含标题行/数字日期时间序列）的合法 .xlsx。"""
+    from xml.sax.saxutils import escape
+
+    def _col_name(idx1: int) -> str:
+        res = ""
+        n = idx1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            res = chr(65 + rem) + res
+        return res
+
+    sheet_overrides: list[str] = []
+    wb_sheets: list[str] = []
+    wb_rels: list[str] = []
+    sheet_xmls: list[tuple[str, str]] = []
+
+    for s_idx, (s_name, matrix) in enumerate(sheets, start=1):
+        sheet_overrides.append(
+            f'<Override PartName="/xl/worksheets/sheet{s_idx}.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        )
+        wb_sheets.append(f'<sheet name="{escape(s_name)}" sheetId="{s_idx}" r:id="rId{s_idx}"/>')
+        wb_rels.append(
+            f'<Relationship Id="rId{s_idx}" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            f'Target="worksheets/sheet{s_idx}.xml"/>'
+        )
+        rows_xml: list[str] = []
+        for r_idx, row in enumerate(matrix, start=1):
+            cells: list[str] = []
+            for c_idx, val in enumerate(row, start=1):
+                if val is None or val == "":
+                    continue
+                ref = f"{_col_name(c_idx)}{r_idx}"
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    cells.append(f'<c r="{ref}"><v>{val}</v></c>')
+                else:
+                    cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{escape(str(val))}</t></is></c>')
+            rows_xml.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
+        sheet_xmls.append(
+            (
+                f"xl/worksheets/sheet{s_idx}.xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(rows_xml)}</sheetData></worksheet>',
+            )
+        )
+
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        f'{"".join(sheet_overrides)}</Types>'
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="xl/workbook.xml"/></Relationships>'
+    )
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<sheets>{"".join(wb_sheets)}</sheets></workbook>'
+    )
+    wb_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'{"".join(wb_rels)}</Relationships>'
+    )
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
+        zf.writestr("_rels/.rels", root_rels.encode("utf-8"))
+        zf.writestr("xl/workbook.xml", workbook.encode("utf-8"))
+        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels_xml.encode("utf-8"))
+        for fname, content in sheet_xmls:
+            zf.writestr(fname, content.encode("utf-8"))
+    return path
+
+
+def test_attendance_xlsx_detail_stream_and_excel_serials(tmp_path: Path) -> None:
+    """验证零依赖 .xlsx 解析：带前置标题行的明细表、Excel 序列日期/小数时间，以及无独立日期列的打卡流水表。"""
+    # 1) 按日明细表（前 2 行为标题说明 + Excel 序列日期 46357=2026-12-01、时间小数 0.3611111=08:40 / 0.7291667=17:30）
+    detail_xlsx = _write_raw_xlsx(
+        tmp_path / "detail.xlsx",
+        [
+            (
+                "打卡明细",
+                [
+                    ["信息技术部考勤统计明细表"],
+                    ["统计周期：2026-12-01 至 2026-12-31"],
+                    ["考勤日期", "姓名", "上班打卡(HH:MM)", "下班打卡(HH:MM)", "考勤状态"],
+                    [46357, "李四", 8.6666667 / 24.0, 17.5 / 24.0, "正常"],
+                    ["2026/12/02", "李四", "08:36", "20:54", "加班"],
+                    ["2026-12-03", "李四", "", "", "年假"],
+                    ["合计", "", "", "", "出勤2天"],
+                ],
+            )
+        ],
+    )
+    recs = load_attendance_file(detail_xlsx, start_date=date(2026, 12, 1), end_date=date(2026, 12, 5))
+    by_d = {r.work_date: r for r in recs}
+    assert sorted(by_d.keys()) == ["2026-12-01", "2026-12-02", "2026-12-03"]
+    assert (by_d["2026-12-01"].clock_in, by_d["2026-12-01"].clock_out) == ("08:40", "17:30")
+    assert by_d["2026-12-01"].employee_name == "李四"
+    assert (by_d["2026-12-02"].clock_in, by_d["2026-12-02"].clock_out) == ("08:36", "20:54")
+    assert by_d["2026-12-03"].is_working_day is False
+
+    # 2) 单次打卡流水表（仅「姓名 + 打卡时间」，无单独日期列，自动提取日期并合并最早/最晚）
+    stream_xlsx = _write_raw_xlsx(
+        tmp_path / "stream.xlsx",
+        [
+            (
+                "流水记录",
+                [
+                    ["姓名", "打卡时间", "打卡地点"],
+                    ["李四", "2026-12-01 08:33:10", "公司大门"],
+                    ["李四", "2026-12-01 12:05:00", "公司大门"],
+                    ["李四", "2026-12-01 20:52:45", "公司大门"],
+                ],
+            )
+        ],
+    )
+    s_recs = load_attendance_file(stream_xlsx, start_date=date(2026, 12, 1), end_date=date(2026, 12, 5))
+    assert len(s_recs) == 1
+    assert (s_recs[0].work_date, s_recs[0].clock_in, s_recs[0].clock_out) == ("2026-12-01", "08:33", "20:52")
+
+
+def test_attendance_xlsx_wecom_calendar_matrix_and_multi_employee_filter(tmp_path: Path) -> None:
+    """验证企微/HR 横向月度日历矩阵表解析，以及多人汇总表按本人姓名过滤与未命中报错。"""
+    import pytest
+
+    matrix_xlsx = _write_raw_xlsx(
+        tmp_path / "wecom_monthly.xlsx",
+        [
+            (
+                "月度汇总",
+                [
+                    ["上下班打卡_月报  统计时间：2026-12-01 至 2026-12-31"],
+                    ["姓名", "部门", "1", "2", "3", "4", "5"],
+                    ["", "", "二", "三", "四", "五", "六"],
+                    ["张三(研发)", "信息技术部", "08:35\n17:38", "08:39\n21:02", "正常", "年假", "休息"],
+                    ["李四(测试)", "信息技术部", "08:42\n17:40", "调休", "08:36\n19:55", "08:30\n17:32", "09:05\n17:35"],
+                ],
+            )
+        ],
+    )
+
+    # 1) 过滤李四
+    lisi_recs = load_attendance_file(
+        matrix_xlsx,
+        start_date=date(2026, 12, 1),
+        end_date=date(2026, 12, 5),
+        target_user="李四",
+    )
+    by_d = {r.work_date: r for r in lisi_recs}
+    assert (by_d["2026-12-01"].clock_in, by_d["2026-12-01"].clock_out) == ("08:42", "17:40")
+    assert by_d["2026-12-02"].is_working_day is False
+    assert (by_d["2026-12-03"].clock_in, by_d["2026-12-03"].clock_out) == ("08:36", "19:55")
+    assert (by_d["2026-12-05"].clock_in, by_d["2026-12-05"].clock_out) == ("09:05", "17:35")
+
+    # 2) 过滤张三（验证“正常”无时间单元格仍记为出勤、年假/休息不计入）
+    zs_recs = load_attendance_file(
+        matrix_xlsx,
+        start_date=date(2026, 12, 1),
+        end_date=date(2026, 12, 5),
+        target_user="张三",
+    )
+    zs_d = {r.work_date: r for r in zs_recs}
+    assert zs_d["2026-12-02"].clock_out == "21:02"
+    assert zs_d["2026-12-03"].is_working_day is True
+    assert zs_d["2026-12-04"].is_working_day is False
+    assert zs_d["2026-12-05"].is_working_day is False
+
+    # 3) 多人表未提供姓名或姓名未命中时，必须明确报错并列出可选姓名
+    with pytest.raises(ValueError, match="张三"):
+        load_attendance_file(matrix_xlsx, start_date=date(2026, 12, 1), end_date=date(2026, 12, 5), target_user="")
+    with pytest.raises(ValueError, match="未匹配到姓名「王五」"):
+        load_attendance_file(matrix_xlsx, start_date=date(2026, 12, 1), end_date=date(2026, 12, 5), target_user="王五")
+
+
+def test_attendance_folder_batch_merge_and_template_roundtrip(tmp_path: Path) -> None:
+    """验证多月文件夹批量合并（忽略 ~$ 临时锁文件）、老式 .xls 友好提示，以及标准空白模板导出回读闭环。"""
+    import pytest
+    from src.attendance import export_attendance_template_xlsx, load_attendance_from_path
+
+    # 1) 模板导出并回读
+    tpl = export_attendance_template_xlsx(tmp_path / "template.xlsx", employee_name="王五", month="2026-12")
+    assert tpl.is_file()
+    tpl_recs, tpl_summary = load_attendance_from_path(
+        tpl,
+        start_date=date(2026, 12, 1),
+        end_date=date(2026, 12, 31),
+        target_user="王五",
+    )
+    assert len(tpl_recs) == 4
+    assert sum(1 for r in tpl_recs if r.is_working_day) == 3
+    assert "王五" in tpl_summary
+
+    # 2) 文件夹跨月合并（.xlsx + .csv，并自动跳过 ~$ 锁文件）
+    folder = tmp_path / "att_dir"
+    folder.mkdir()
+    _write_raw_xlsx(
+        folder / "2026-11.xlsx",
+        [("Sheet1", [["日期", "上班打卡", "下班打卡"], ["2026-11-30", "08:35", "17:38"]])],
+    )
+    (folder / "2026-12.csv").write_text(
+        "日期,上班打卡,下班打卡\n2026-12-01,08:38,20:55\n",
+        encoding="gb18030",
+    )
+    (folder / "~$2026-12.xlsx").write_text("lock", encoding="utf-8")
+
+    merged, merged_summary = load_attendance_from_path(
+        folder,
+        start_date=date(2026, 11, 30),
+        end_date=date(2026, 12, 2),
+    )
+    assert [r.work_date for r in merged] == ["2026-11-30", "2026-12-01"]
+    assert "2 个文件" in merged_summary
+
+    # 3) 老式 .xls 给出明确转换提示
+    old_xls = tmp_path / "legacy.xls"
+    old_xls.write_bytes(b"\xd0\xcf\x11\xe0")
+    with pytest.raises(ValueError, match="另存为 .xlsx"):
+        load_attendance_file(old_xls, start_date=date(2026, 12, 1), end_date=date(2026, 12, 31))
+
+
+def test_attendance_source_mode_switch_and_strict_boundaries(tmp_path: Path) -> None:
+    """验证默认小程序 / 手动切本地文件双模式行为、切回保留路径、解耦 Mock 与严格报错边界。"""
+    import pytest
+    from src.attendance import collect_attendance_for_range
+
+    xlsx_path = _write_raw_xlsx(
+        tmp_path / "local_att.xlsx",
+        [("打卡", [["日期", "姓名", "上班打卡", "下班打卡"], ["2026-12-01", "赵六", "08:32", "20:58"]])],
+    )
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("configured: true\nmode: mock\noutput:\n  dir: output\n", encoding="utf-8")
+    cfg = load_config(cfg_file)
+    assert cfg.worklog.attendance_source == "api"
+
+    mock_client = MockPerfApiClient(cfg)
+
+    # 1) 保留本地路径但处于默认 api 模式 -> 走小程序/Mock，不误读本地文件
+    cfg.worklog.attendance_file = str(xlsx_path)
+    cfg.worklog.attendance_source = "api"
+    api_items, api_summary = collect_attendance_for_range(
+        cfg,
+        api_client=mock_client,
+        start_date=date(2026, 12, 1),
+        end_date=date(2026, 12, 3),
+        commits_by_date={},
+    )
+    assert all(i.source == "mock" for i in api_items)
+    assert "Mock" in api_summary
+
+    # 2) 手动切换为 file 模式 -> 即使小程序是 mock 模式也优先读真实本地 Excel（不被 Mock 覆盖）
+    cfg.worklog.attendance_source = "file"
+    file_items, file_summary = collect_attendance_for_range(
+        cfg,
+        api_client=mock_client,
+        start_date=date(2026, 12, 1),
+        end_date=date(2026, 12, 3),
+        commits_by_date={},
+    )
+    assert len(file_items) == 1
+    assert file_items[0].source == "file"
+    assert file_items[0].clock_out == "20:58"
+    assert "local_att.xlsx" in file_summary
+
+    # 3) file 模式但所选日期范围内无匹配数据 -> 明确报错（含文件实际日期范围），绝不悄悄回退假工时
+    with pytest.raises(ValueError, match="2026-12-01 ～ 2026-12-01"):
+        collect_attendance_for_range(
+            cfg,
+            api_client=mock_client,
+            start_date=date(2027, 1, 1),
+            end_date=date(2027, 1, 31),
+            commits_by_date={},
+        )
+
+    # 4) file 模式但未配置文件路径 -> 明确报错
+    cfg.worklog.attendance_file = ""
+    with pytest.raises(ValueError, match="尚未配置考勤文件路径"):
+        collect_attendance_for_range(
+            cfg,
+            api_client=mock_client,
+            start_date=date(2026, 12, 1),
+            end_date=date(2026, 12, 3),
+            commits_by_date={},
+        )
+
+    # 5) Real 模式 api 返回 0 条打卡数据 -> 给出清晰提示引导切换本地 Excel
+    class EmptyRealClient:
+        mode_name = "real"
+
+        def fetch_attendance_month(self, month: str):
+            return {"Code": 0, "Data": []}
+
+    cfg.worklog.attendance_source = "api"
+    cfg.api.endpoints.attendance_records.path = "/Attendance/List"
+    _inferred, empty_summary = collect_attendance_for_range(
+        cfg,
+        api_client=EmptyRealClient(),
+        start_date=date(2026, 12, 1),
+        end_date=date(2026, 12, 2),
+        commits_by_date={},
+    )
+    assert "小程序考勤接口返回 0 条记录" in empty_summary
+    assert "本地打卡 Excel" in empty_summary
+
+    # 6) 向后兼容旧版 config.yaml（仅配了 attendance_file、未写 attendance_source 时自动识别为 file）
+    legacy_cfg_file = tmp_path / "legacy_config.yaml"
+    legacy_cfg_file.write_text(
+        f"configured: true\nmode: mock\nworklog:\n  attendance_file: {json.dumps(str(xlsx_path))}\n",
+        encoding="utf-8",
+    )
+    legacy_cfg = load_config(legacy_cfg_file)
+    assert legacy_cfg.worklog.attendance_source == "file"
+
+
+def test_interactive_attendance_source_config_menu(tmp_path: Path, monkeypatch) -> None:
+    """验证交互式「配置考勤打卡来源」菜单：导出模板 -> 切换本地文件 -> 切回小程序保留路径。"""
+    from rich.prompt import Prompt
+    from src.setup_wizard import configure_attendance_source_interactive
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("configured: true\nmode: mock\noutput:\n  dir: output\n", encoding="utf-8")
+    cfg = load_config(cfg_file)
+    cfg.worklog.employee_name = "李四"
+
+    tpl_expected = cfg.output_dir_path / "worklog" / "考勤打卡模板_2026-12.xlsx"
+    # 依次操作：[4] 导出模板 -> [2] 切换本地文件(填入模板路径) -> [3] 设置姓名过滤 -> [1] 切回小程序 -> [0] 返回
+    answers = iter(["4", "2", str(tpl_expected), "3", "李四", "1", "0"])
+    monkeypatch.setattr(Prompt, "ask", classmethod(lambda cls, *a, **kw: next(answers)))
+
+    console = Console(record=True)
+    configure_attendance_source_interactive(console, cfg, month="2026-12")
+
+    assert tpl_expected.is_file()
+    # 切回小程序后，attendance_source 为 api，同时保留了本地文件路径与姓名过滤
+    assert cfg.worklog.attendance_source == "api"
+    assert cfg.worklog.attendance_file == str(tpl_expected)
+    assert cfg.worklog.attendance_user == "李四"
+    reloaded = load_config(cfg_file)
+    assert reloaded.worklog.attendance_source == "api"
+    assert reloaded.worklog.attendance_file == str(tpl_expected)

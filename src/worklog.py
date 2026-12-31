@@ -40,6 +40,7 @@ from src.config import (
     WORKLOG_ROLE_LABELS,
     AiProvider,
     AppConfig,
+    AttendanceSource,
     WorklogRole,
     get_months_between,
 )
@@ -313,8 +314,11 @@ def resolve_employee_name(
             if form.employee_name.strip():
                 return form.employee_name.strip()
         for att in attendance_records or []:
-            if att.source in ("api", "file") and att.employee_name.strip():
+            if att.source == "api" and att.employee_name.strip():
                 return att.employee_name.strip()
+    for att in attendance_records or []:
+        if att.source == "file" and att.employee_name.strip():
+            return att.employee_name.strip()
     if zentao_result and zentao_result.matched_user.strip():
         return zentao_result.matched_user.strip()
     if git_result:
@@ -1065,6 +1069,8 @@ def generate_worklog_draft(
     start_date: date,
     end_date: date,
     attendance_file: Path | None = None,
+    attendance_source_override: AttendanceSource | None = None,
+    attendance_user_override: str = "",
     employee_name_override: str = "",
     project_override: str = "",
     role_override: WorklogRole | None = None,
@@ -1210,11 +1216,23 @@ def generate_worklog_draft(
             f"{zentao_result.source_label}（命中 {len(in_range_events)} 条事件 / 覆盖 {in_range_days} 天{user_part}）"
         )
 
-    # 4. 采集考勤打卡记录（优先文件 -> 小程序接口 -> Mock -> 回退推断，周末禅道活动也纳入推断）
+    # 4. 采集考勤打卡记录（按配置的 api / file 模式加载，周末禅道活动也纳入推断）
     if checklist is not None:
         checklist.start("attendance")
     _notify("正在加载个人考勤打卡数据...")
     extra_activity_dates = set(zentao_by_date.keys()) if zentao_by_date else None
+    real_form_name_for_att = (
+        ""
+        if is_mock_api
+        else next((f.employee_name.strip() for f in perf_forms if f.employee_name.strip()), "")
+    )
+    att_target_user = (
+        attendance_user_override.strip()
+        or config.worklog.attendance_user.strip()
+        or employee_name_override.strip()
+        or config.worklog.employee_name.strip()
+        or real_form_name_for_att
+    )
     attendance_records, attendance_summary = collect_attendance_for_range(
         config,
         api_client=api_client,
@@ -1222,6 +1240,8 @@ def generate_worklog_draft(
         end_date=end_date,
         commits_by_date=commits_by_date,
         attendance_file=attendance_file,
+        attendance_source_override=attendance_source_override,
+        attendance_user=att_target_user,
         extra_activity_dates=extra_activity_dates,
     )
     working_days_cnt = sum(1 for a in attendance_records if a.is_working_day)

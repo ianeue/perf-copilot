@@ -48,9 +48,11 @@ from src.api_client import (
 )
 from src.capture_importer import import_capture_interactive
 from src.config import (
+    ATTENDANCE_SOURCE_LABELS,
     WORKLOG_ROLE_LABELS,
     AiProvider,
     AppConfig,
+    AttendanceSource,
     WorklogRole,
     clean_path_input,
     get_current_month,
@@ -71,6 +73,7 @@ from src.prompt_builder import (
 )
 from src.setup_wizard import (
     configure_api_and_login_interactive,
+    configure_attendance_source_interactive,
     configure_employee_name_interactive,
     configure_wecom_smartsheet_interactive,
     run_ai_provider_menu,
@@ -528,6 +531,8 @@ def run_worklog_flow(
     start_date: date,
     end_date: date,
     attendance_file: Path | None = None,
+    attendance_source_override: AttendanceSource | None = None,
+    attendance_user: str = "",
     employee_name: str = "",
     project_override: str = "",
     role_override: WorklogRole | None = None,
@@ -564,6 +569,8 @@ def run_worklog_flow(
             start_date=start_date,
             end_date=end_date,
             attendance_file=attendance_file,
+            attendance_source_override=attendance_source_override,
+            attendance_user_override=attendance_user,
             employee_name_override=employee_name,
             project_override=project_override,
             role_override=role_override,
@@ -1221,6 +1228,8 @@ def execute_mode(
     start_date: date | None = None,
     end_date: date | None = None,
     attendance_file: Path | None = None,
+    attendance_source_override: AttendanceSource | None = None,
+    attendance_user: str = "",
     employee_name: str = "",
     project_override: str = "",
     role_override: WorklogRole | None = None,
@@ -1308,6 +1317,8 @@ def execute_mode(
                     start_date=eff_start,
                     end_date=eff_end,
                     attendance_file=attendance_file,
+                    attendance_source_override=attendance_source_override,
+                    attendance_user=attendance_user,
                     employee_name=employee_name,
                     project_override=project_override,
                     role_override=role_override,
@@ -1448,7 +1459,16 @@ def _run_worklog_submenu(
             else "[dim]未配置（测试可选）[/dim]"
         )
         att_ep_ready = bool(config.api.endpoints.attendance_records.path.strip())
-        att_label = "[green]已对接小程序考勤[/green]" if att_ep_ready else "[yellow]未抓包（按工作日/提交推断）[/yellow]"
+        if config.worklog.attendance_source == "file":
+            if config.worklog.attendance_file.strip():
+                att_label = f"[bold cyan]本地文件（{Path(config.worklog.attendance_file).name}）[/bold cyan]"
+            else:
+                att_label = "[yellow]本地文件（未配置路径）[/yellow]"
+        elif att_ep_ready:
+            att_label = "[green]公司小程序（默认）[/green]"
+        else:
+            att_label = "[yellow]公司小程序（未抓包，按提交推断）[/yellow]"
+        att_short_mode = ATTENDANCE_SOURCE_LABELS.get(config.worklog.attendance_source, config.worklog.attendance_source)
         wecom_proj_cnt = len(config.worklog.wecom.project_record_map)
         if config.wecom_secrets.is_ready() and wecom_proj_cnt > 0:
             wecom_label = f"[green]已就绪[/green] [dim](项目映射 {wecom_proj_cnt} 个)[/dim]"
@@ -1472,11 +1492,15 @@ def _run_worklog_submenu(
         console.print("  [bold yellow][4][/bold yellow] 推送工作日志到企微「工作日志表」（仅新增，支持 Dry-Run / 单条试写）")
         console.print(f"  [dim][5] 切换默认岗位角色（当前：{role_label}）[/dim]")
         console.print("  [dim][6] 配置禅道 Bug 导出文件 / 文件夹（测试可选）[/dim]")
+        console.print(f"  [dim][7] 配置考勤打卡来源（当前：{att_short_mode} / 可切本地 Excel 或导出模板）[/dim]")
         console.print("  [dim][0] 返回主菜单[/dim]")
 
-        sub = Prompt.ask("请选择", choices=["1", "2", "3", "4", "5", "6", "0"], default="1")
+        sub = Prompt.ask("请选择", choices=["1", "2", "3", "4", "5", "6", "7", "0"], default="1")
         if sub == "0":
             return
+        if sub == "7":
+            configure_attendance_source_interactive(console, config, month=month)
+            continue
         if sub == "3":
             config.worklog.style = "balanced" if config.worklog.style == "concise" else "concise"
             save_config(config)
@@ -1577,16 +1601,21 @@ def _run_worklog_submenu(
             configure_employee_name_interactive(console, config, is_initial=False)
 
         att_file_path: Path | None = None
-        if (
-            api_mode == "real"
+        if config.worklog.attendance_source == "file" and not config.worklog.attendance_file.strip():
+            console.print("[yellow]提示：当前考勤来源已设为「本地打卡文件」，但尚未配置路径，请先配置：[/yellow]")
+            configure_attendance_source_interactive(console, config, month=month)
+            if config.worklog.attendance_source == "file" and not config.worklog.attendance_file.strip():
+                continue
+        elif (
+            config.worklog.attendance_source == "api"
+            and api_mode == "real"
             and not config.api.endpoints.attendance_records.path.strip()
-            and not config.worklog.attendance_file.strip()
         ):
             console.print(
                 "[yellow]提示：当前尚未抓包接入小程序考勤打卡接口，本次将按「工作日 08:40-17:30 + 晚间/周末 Git 提交」推断工时。[/yellow]"
             )
             console.print(
-                "[dim]如需使用真实打卡时间，可回主菜单选 [3] 小程序登录与抓包，或把本地考勤 .json/.csv 拖入下方：[/dim]"
+                "[dim]如需使用真实打卡时间，可回主菜单选 [3] 小程序登录与抓包，或把本地考勤 .xlsx/.csv/.json 拖入下方：[/dim]"
             )
             raw_att = clean_path_input(
                 Prompt.ask("本地打卡文件路径（直接回车跳过并继续生成）", default="")
@@ -1817,9 +1846,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="worklog 模式自定义结束日期（YYYY-MM-DD）",
     )
     parser.add_argument(
+        "--attendance-source",
+        choices=["api", "file"],
+        default=None,
+        help="worklog 模式可选：临时覆盖考勤来源（api 公司小程序 | file 本地打卡文件）",
+    )
+    parser.add_argument(
         "--attendance-file",
         default=None,
-        help="worklog 模式可选：指定本地考勤打卡记录文件（.json 或 .csv）",
+        help="worklog 模式可选：指定本地考勤打卡文件或文件夹（支持 .xlsx / .csv / .json；指定后本次强制走本地文件）",
+    )
+    parser.add_argument(
+        "--attendance-user",
+        default="",
+        help="worklog 模式可选：多人考勤汇总表中的本人姓名过滤（留空自动复用员工姓名）",
     )
     parser.add_argument(
         "--employee-name",
@@ -2006,6 +2046,8 @@ def main(argv: list[str] | None = None) -> int:
         start_date=start_dt,
         end_date=end_dt,
         attendance_file=attendance_file,
+        attendance_source_override=args.attendance_source,
+        attendance_user=args.attendance_user,
         employee_name=args.employee_name,
         project_override=args.project,
         role_override=args.role,

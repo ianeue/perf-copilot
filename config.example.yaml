@@ -129,8 +129,12 @@ worklog:
   split_strategy: "by_day_project"
   # concise（推荐：12~40字极简单行为主，贴近部门真实习惯）| balanced（25~60字精炼1~2短点）
   style: "concise"
-  # 可选：手动导入的打卡记录 JSON/CSV 文件路径
+  # 考勤打卡数据来源：api（默认，拉公司小程序打卡数据）| file（手动切换为本地打卡 Excel/CSV/JSON 文件或文件夹）
+  attendance_source: "api"
+  # 本地打卡文件或文件夹路径（支持 .xlsx / .csv / .json；切回 api 模式时自动保留不丢失）
   attendance_file: ""
+  # 可选：多人考勤汇总表中的本人姓名过滤（留空时自动复用 employee_name；单人表自动识别）
+  attendance_user: ""
   # 可选：禅道 Bug 导出文件路径或目录（支持 .csv / 无后缀 csv / .xlsx，适合测试岗位补写日报）
   zentao_file: ""
   # 可选：禅道人员姓名过滤（留空时自动复用 employee_name，单人导出表会自动识别）
