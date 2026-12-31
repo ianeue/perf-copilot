@@ -6,9 +6,9 @@ import calendar
 import json
 import os
 import re
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import yaml
@@ -16,6 +16,60 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 MONTH_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+DATE_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
+
+
+def validate_date_str(raw: str) -> date:
+    """校验 YYYY-MM-DD 格式日期字符串并返回 date 对象。"""
+    cleaned = raw.strip()
+    if not DATE_PATTERN.match(cleaned):
+        raise ValueError(f"日期格式无效: {raw!r}，请使用 YYYY-MM-DD 格式（例如 2026-12-01）")
+    try:
+        return datetime.strptime(cleaned, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise ValueError(f"日期无效: {raw!r}") from exc
+
+
+def get_months_between(start_date: date, end_date: date) -> list[str]:
+    """返回覆盖 [start_date, end_date] 的所有 YYYY-MM 月份列表（升序）。"""
+    if end_date < start_date:
+        raise ValueError(f"结束日期 {end_date.isoformat()} 不能早于开始日期 {start_date.isoformat()}")
+    months: list[str] = []
+    y, m = start_date.year, start_date.month
+    while (y, m) <= (end_date.year, end_date.month):
+        months.append(f"{y:04d}-{m:02d}")
+        if m == 12:
+            y += 1
+            m = 1
+        else:
+            m += 1
+    return months
+
+
+def infer_project_name_from_repo(repo_name: str, repo_path: str = "") -> str:
+    """当仓库未显式配置 project_name 时，根据仓库名/路径智能推断部门项目名。"""
+    combined = f"{repo_name} {repo_path}".upper()
+    if "WMS" in combined:
+        return "WMS"
+    if "MES" in combined:
+        return "MES"
+    if "QMS" in combined:
+        return "QMS"
+    if "LIS" in combined:
+        return "LIS"
+    if "CRM" in combined:
+        return "销售后台、CRM"
+    if "ERP" in combined:
+        if "国际" in combined or "INTL" in combined or "OVERSEA" in combined:
+            return "国际ERP系统"
+        if "普利泰" in combined or "PLT" in combined:
+            return "普利泰ERP"
+        if "深圳" in combined or "SZ" in combined:
+            return "ERP项目"
+        if "斯马特" in combined:
+            return "斯马特ERP"
+        return "成都诊断ERP"
+    return repo_name.strip() or "MES"
 
 
 def validate_month_str(month: str) -> str:
@@ -65,6 +119,7 @@ class RepoConfig(BaseModel):
     path: str = ""
     url: str = ""
     name: str = ""
+    project_name: str = ""
     branch: str = ""
     scan_all_branches: bool = True
     include_merges: bool = False
@@ -110,6 +165,14 @@ class RepoConfig(BaseModel):
         if resolved_path is not None:
             return resolved_path.name
         return Path(self.path).name or "local-repo"
+
+    def effective_project_name(self, resolved_path: Path | None = None) -> str:
+        """返回该仓库对应的工作日志项目名称（优先显式配置，其次按仓库名/路径推断）。"""
+        if self.project_name.strip():
+            return self.project_name.strip()
+        disp = self.display_name(resolved_path)
+        loc = str(resolved_path) if resolved_path is not None else (self.path or self.url)
+        return infer_project_name_from_repo(disp, loc)
 
 
 class GitConfig(BaseModel):
@@ -211,6 +274,8 @@ class EndpointConfig(BaseModel):
 
     method: Literal["GET", "POST", "PUT", "PATCH"] = "GET"
     path: str
+    query_template: dict[str, str] = Field(default_factory=dict)
+    body_template: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("method", mode="before")
     @classmethod
@@ -232,6 +297,9 @@ class ApiEndpointsConfig(BaseModel):
     )
     save_plan_draft: EndpointConfig = Field(
         default_factory=lambda: EndpointConfig(method="POST", path="/api/perf/plan/draft")
+    )
+    attendance_records: EndpointConfig = Field(
+        default_factory=lambda: EndpointConfig(method="POST", path="")
     )
 
 
@@ -264,6 +332,22 @@ class OutputConfig(BaseModel):
     """本地草稿与预览归档目录配置。"""
 
     dir: str = "output"
+
+
+class WorklogConfig(BaseModel):
+    """每日工作日志补写/生成配置（对齐信息技术部项目管理工作日志表）。"""
+
+    employee_name: str = ""
+    default_project: str = ""
+    standard_start: str = "08:40"
+    standard_end: str = "17:30"
+    early_grace_end: str = "08:45"
+    normal_end_grace: str = "18:15"
+    overtime_round_minutes: int = Field(default=30, ge=5, le=60)
+    split_strategy: Literal["by_day_project", "single_per_day"] = "by_day_project"
+    style: Literal["concise", "balanced"] = "concise"
+    attendance_file: str = ""
+    max_days_per_ai_batch: int = Field(default=15, ge=5, le=40)
 
 
 class ApiSecrets(BaseModel):
@@ -308,6 +392,7 @@ class AppConfig(BaseModel):
     ai: AiConfig = Field(default_factory=AiConfig)
     api: ApiConfig = Field(default_factory=ApiConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
+    worklog: WorklogConfig = Field(default_factory=WorklogConfig)
 
     # 运行时路径上下文（不参与 YAML 序列化，绝不泄漏敏感信息）
     base_dir: Path = Field(default_factory=lambda: Path.cwd(), exclude=True)

@@ -7,6 +7,9 @@ config.yaml
 # Generated draft outputs & logs
 output/
 
+# Local reference docs / company spreadsheets (never commit internal data)
+docs/
+
 # Remote Git bare mirror cache
 .cache/
 

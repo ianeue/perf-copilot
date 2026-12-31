@@ -882,6 +882,7 @@ def test_first_run_setup_wizard_persists_config_and_env_without_leaking_secrets(
             "1",                              # 添加本地项目目录
             f'"{repo}"',                      # 模拟拖入带引号的路径
             "Demo.MES.App",                   # 仓库显示名
+            "MES",                            # 所属工作日志项目名称
             "0",                              # 完成仓库配置
             "1",                              # 勾选自动探测到的第 1 位作者（张三）
             "3",                              # 选择 AI 引擎：Codex CLI
@@ -914,6 +915,7 @@ def test_first_run_setup_wizard_persists_config_and_env_without_leaking_secrets(
     assert reloaded.mode == "real"
     assert len(reloaded.git.repos) == 1
     assert reloaded.git.repos[0].name == "Demo.MES.App"
+    assert reloaded.git.repos[0].project_name == "MES"
     assert "zhangsan@company.com" in reloaded.git.authors
     assert reloaded.secrets.token == "tok_secret_987654"
     assert reloaded.effective_api_base_url == "https://perf.company.internal"
@@ -1037,8 +1039,8 @@ def test_har_capture_importer_filters_noise_extracts_auth_and_sanitizes(
     cfg_file.write_text("configured: true\nmode: mock\noutput:\n  dir: output\n", encoding="utf-8")
     cfg = load_config(cfg_file)
 
-    # 依次选：1=列表，2=详情，3=故意误选 submit（应被安全红线拦截忽略），空=跳过下月草稿
-    answers = iter(["1", "2", "3", ""])
+    # 依次选：1=列表，2=详情，3=故意误选 submit（应被安全红线拦截忽略），空=跳过下月草稿，空=跳过考勤打卡
+    answers = iter(["1", "2", "3", "", ""])
     monkeypatch.setattr(Prompt, "ask", classmethod(lambda cls, *a, **kw: next(answers)))
     monkeypatch.setattr(Confirm, "ask", classmethod(lambda cls, *a, **kw: False))
 

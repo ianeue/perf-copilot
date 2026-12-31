@@ -10,6 +10,7 @@ git:
   repos:
     - type: local
       name: "perf-copilot"
+      project_name: ""
       path: "."
       scan_all_branches: true
       auto_fetch: false
@@ -89,6 +90,14 @@ api:
     save_plan_draft:
       method: "POST"
       path: "/Performance/AchievementApplets/AchievementsAppletsMethod/AddPerformancePlanning"
+    # 月度考勤打卡查询接口（已预置公司小程序真实接口，同事拉取后无需重新抓包）
+    attendance_records:
+      method: "POST"
+      path: "/Performance/EnterpriseWeChatRelatedMethod/GetAttendancestatebaseDataList"
+      query_template: {}
+      body_template:
+        Month: "{month}"
+        UserID: "{user_id}"
   forbidden_path_keywords:
     - "submit"
     - "approve"
@@ -101,3 +110,21 @@ api:
 
 output:
   dir: "output"
+
+worklog:
+  # 人员姓名（留空时自动从小程序绩效考核表读取）
+  employee_name: ""
+  # 无代码提交日的默认项目名（留空则取首个仓库的 project_name，如 MES / WMS / 成都诊断ERP）
+  default_project: ""
+  standard_start: "08:40"
+  standard_end: "17:30"
+  early_grace_end: "08:45"
+  normal_end_grace: "18:15"
+  overtime_round_minutes: 30
+  # by_day_project（推荐：按天+项目聚合，单项目全天1条，跨项目自动拆条）| single_per_day
+  split_strategy: "by_day_project"
+  # concise（推荐：12~40字极简单行为主，贴近部门真实习惯）| balanced（25~60字精炼1~2短点）
+  style: "concise"
+  # 可选：手动导入的打卡记录 JSON/CSV 文件路径
+  attendance_file: ""
+  max_days_per_ai_batch: 15

@@ -1413,7 +1413,7 @@ def install_provider_interactive(
             "常见排查与手动安装方式：\n"
             f"1. 手动在新终端执行：[bold]{spec.install_display_cmd}[/bold]\n"
             "2. 如在公司内网，请确认 HTTP/HTTPS 代理已配置；\n"
-            "3. 若安装程序已成功但尚未写入当前窗口，重新双击 `点我生成绩效.bat` 即可生效。",
+            "3. 若安装程序已成功但尚未写入当前窗口，重新双击 `点我启动助手.bat` 即可生效。",
             title="安装未完成",
             border_style="red",
         )

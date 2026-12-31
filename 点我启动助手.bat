@@ -8,7 +8,7 @@ pushd "%~dp0"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 
-title perf-copilot - 本地绩效草稿生成工具
+title perf-copilot - 绩效与工作日志助手
 
 REM 优先使用项目内 .venv 虚拟环境，否则回退系统 python
 set "PYTHON_EXE="

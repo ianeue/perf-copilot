@@ -468,6 +468,10 @@ class PerfApiClient(ABC):
     ) -> SaveDraftResult:
         """保存下月绩效目标草稿（严禁提交审批）。"""
 
+    def fetch_attendance_month(self, month: str) -> Any:
+        """拉取指定月份（YYYY-MM）的个人打卡记录原始响应（默认空列表，由 Real 客户端覆盖）。"""
+        return []
+
 
 class MockPerfApiClient(PerfApiClient):
     """基于本地 mock/*.json 的模拟客户端（抓包前全流程测试）。"""
@@ -578,7 +582,7 @@ class RealPerfApiClient(PerfApiClient):
     def _make_client(self) -> httpx.Client:
         if not self.config.secrets.has_credentials():
             raise ApiClientError(
-                "Real 模式缺少鉴权凭证：请运行主菜单 [6] 一键抓包自动导入，或在 [4] 中配置登录 Token。"
+                "Real 模式缺少鉴权凭证：请进入主菜单 [3] 小程序登录与抓包 一键录制导入或手动配置 Token。"
             )
         return httpx.Client(
             base_url=self.config.effective_api_base_url,
@@ -615,7 +619,7 @@ class RealPerfApiClient(PerfApiClient):
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             body_preview = exc.response.text[:300]
-            hint = "（Token/Cookie 可能已过期，请在主菜单选 [6] 重新录制刷新登录态）" if status in (401, 403) else ""
+            hint = "（Token/Cookie 可能已过期，请在主菜单选 [3] 小程序登录与抓包 重新录制刷新）" if status in (401, 403) else ""
             raise ApiClientError(f"API 请求失败 [{status}] {endpoint.method} {path}{hint}: {body_preview}") from exc
         except httpx.HTTPError as exc:
             raise ApiClientError(f"网络请求异常 {endpoint.method} {path}: {exc}") from exc
@@ -671,7 +675,7 @@ class RealPerfApiClient(PerfApiClient):
             raise ApiClientError(
                 f"当前尚未抓包对接小程序的「{kind}保存草稿」写接口。\n"
                 "本地 preview.md 已按公司真实格式生成好，你可以直接复制填入小程序；\n"
-                f"如需自动保存，请在主菜单选 [6] 录制一次小程序内点击「{kind}保存草稿」的请求即可接入。"
+                f"如需自动保存，请在主菜单选 [3] 小程序登录与抓包 录制一次小程序内点击「{kind}保存草稿」的请求即可接入。"
             )
 
     def save_review_draft(
@@ -729,6 +733,32 @@ class RealPerfApiClient(PerfApiClient):
             message=f"已成功保存 {draft.month} 下月绩效目标草稿（仅草稿态，未发起审批）{('：' + msg) if msg else ''}。",
             raw_response=raw_resp if isinstance(raw_resp, dict) else {"data": raw_resp},
         )
+
+    def fetch_attendance_month(self, month: str) -> Any:
+        """按已抓包配置的 attendance_records 端点拉取指定月份的个人打卡数据。"""
+        from src.attendance import render_attendance_endpoint_request
+
+        ep = self.config.api.endpoints.attendance_records
+        if not ep.path.strip():
+            raise ApiClientError(
+                "尚未配置小程序考勤打卡接口（api.endpoints.attendance_records.path 为空）。"
+                "请在主菜单选 [3] 小程序登录与抓包 一键录制并打开一次小程序考勤记录页面完成接入。"
+            )
+        user_id = ""
+        # 仅当路径/参数模板需要 {user_id} 时才去查 user_id，避免多余请求
+        serialized = f"{ep.path} {ep.query_template} {ep.body_template}"
+        if "{user_id}" in serialized:
+            try:
+                user_id = self._resolve_applet_user_id()
+            except ApiClientError:
+                user_id = ""
+        rendered_path, body = render_attendance_endpoint_request(ep, month=month, user_id=user_id)
+        raw_resp = self._request_json(
+            EndpointConfig(method=ep.method, path=rendered_path),
+            json_body=body,
+            is_write=False,
+        )
+        return _unwrap_data(raw_resp)
 
 
 def build_review_draft_payload(draft: ReviewDraft) -> dict[str, Any]:

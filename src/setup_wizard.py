@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -36,6 +37,7 @@ from src.config import (
     AppConfig,
     EndpointConfig,
     RepoConfig,
+    infer_project_name_from_repo,
     mask_secret,
     reload_secrets,
     save_config,
@@ -99,6 +101,7 @@ def print_config_overview(console: Console, config: AppConfig) -> None:
         f"[bold]小程序登录态[/bold]：Token={mask_secret(config.secrets.token)} | Cookie={mask_secret(config.secrets.cookie)}",
         f"[bold]Git HTTPS 登录[/bold]：账号={git_user or '未配置（默认用本机凭据管理器）'} | 密码={mask_secret(git_pass)}",
         f"[bold]Git 作者过滤[/bold]：{', '.join(config.git.authors) if config.git.authors else '未指定（自动读取仓库 git config）'}",
+        f"[bold]考勤打卡接口[/bold]：{'[green]' + config.api.endpoints.attendance_records.path + '[/green]' if config.api.endpoints.attendance_records.path.strip() else '[dim]未抓包对接（日志将按工作日/提交时间推断，可在主菜单 [3] 小程序登录与抓包接入）[/dim]'}",
         f"[bold]已配置仓库数[/bold]：{len(config.git.repos)} 个",
     ]
     console.print(Panel("\n".join(lines), title="当前配置与登录状态（敏感信息已脱敏）", border_style="cyan"))
@@ -107,6 +110,7 @@ def print_config_overview(console: Console, config: AppConfig) -> None:
         table = Table(box=box.ROUNDED, show_lines=False)
         table.add_column("#", justify="right", style="dim")
         table.add_column("名称", style="bold")
+        table.add_column("所属项目", style="green")
         table.add_column("类型", style="cyan")
         table.add_column("路径 / URL")
         table.add_column("选项", style="dim")
@@ -125,6 +129,7 @@ def print_config_overview(console: Console, config: AppConfig) -> None:
             table.add_row(
                 str(idx),
                 r.display_name(),
+                r.effective_project_name(),
                 "远程" if r.type == "remote" else "本地",
                 loc,
                 ", ".join(opts),
@@ -221,11 +226,20 @@ def _prompt_add_local_repo(console: Console, config: AppConfig) -> RepoConfig | 
 
         default_name = resolved.name
         name = Prompt.ask("仓库显示名称", default=default_name).strip() or default_name
+        inferred_proj = infer_project_name_from_repo(name, str(resolved))
+        project_name = (
+            Prompt.ask(
+                "所属工作日志项目名称（如 MES / WMS / 成都诊断ERP）",
+                default=inferred_proj,
+            ).strip()
+            or inferred_proj
+        )
         scan_all = Confirm.ask("扫描全部分支并去重？（推荐，防切分支漏统计）", default=True)
         auto_fetch = Confirm.ask("每次扫描前自动执行只读 git fetch？（不改动工作区代码）", default=False)
         return RepoConfig(
             type="local",
             name=name,
+            project_name=project_name,
             path=cleaned,
             scan_all_branches=scan_all,
             auto_fetch=auto_fetch,
@@ -246,6 +260,14 @@ def _prompt_add_remote_repo(console: Console, config: AppConfig) -> RepoConfig |
         if default_name.endswith(".git"):
             default_name = default_name[:-4]
         name = Prompt.ask("仓库显示名称", default=default_name or "remote-repo").strip()
+        inferred_proj = infer_project_name_from_repo(name or default_name, raw_url)
+        project_name = (
+            Prompt.ask(
+                "所属工作日志项目名称（如 MES / WMS / 成都诊断ERP）",
+                default=inferred_proj,
+            ).strip()
+            or inferred_proj
+        )
         ssl_verify = True
         if raw_url.lower().startswith("https://"):
             ssl_verify = Confirm.ask("是否校验 HTTPS 证书？（公司内网自签名证书请选 n）", default=True)
@@ -254,6 +276,7 @@ def _prompt_add_remote_repo(console: Console, config: AppConfig) -> RepoConfig |
             repo = RepoConfig(
                 type="remote",
                 name=name or default_name,
+                project_name=project_name,
                 url=raw_url,
                 scan_all_branches=True,
                 ssl_verify=ssl_verify,
@@ -701,7 +724,7 @@ def run_initial_setup_wizard(console: Console, config: AppConfig) -> AppConfig:
             f"[bold green]✓ 初始化配置已全部保存！[/bold green]\n"
             f"• 配置文件：{config.config_path}\n"
             f"• 凭证文件：{config.env_file_path}（若配置了密码/Token）\n"
-            "后续如需修改仓库、切换 AI 引擎或更新登录态，随时在主菜单选 [bold][4][/bold] 即可。",
+            "后续如需修改仓库或切换 AI 引擎，随时在主菜单选 [bold][4] 系统设置[/bold]；刷新小程序登录态选 [bold][3] 小程序登录与抓包[/bold]。",
             border_style="green",
         )
     )
@@ -715,29 +738,27 @@ def run_settings_menu(
     month: str,
     dry_run: bool,
     api_mode: str,
+    view_authors_cb: Callable[[], None] | None = None,
 ) -> tuple[str, bool, str]:
-    """日常配置与登录管理菜单（修改后立即持久化，下次生效）。"""
+    """二级菜单：[4] 系统设置（修改后立即持久化，下次生效）。"""
     while True:
         ai_status = detect_provider(config.ai.provider, config.ai)
         ai_state = "已就绪" if ai_status.installed else "未安装"
         console.print()
-        console.print("[bold cyan]配置与登录管理（所有更改自动保存）[/bold cyan]")
-        console.print("  [1] 查看当前配置与登录状态（脱敏）")
-        console.print("  [2] 管理代码仓库（新增本地/远程仓库、删除仓库）")
-        console.print("  [3] 自动探测 / 修改我的 Git 作者身份")
-        console.print("  [4] 配置 / 更新 Git HTTPS 登录账号密码")
-        console.print("  [5] 配置 / 更新小程序模式与登录 Token/Cookie")
+        console.print("[bold cyan]系统设置（所有更改自动保存）[/bold cyan]")
+        console.print("  [1] 查看当前配置与登录状态（脱敏总览）")
+        console.print("  [2] 代码仓库与项目映射管理（新增/删除仓库，配置 MES/WMS/ERP）")
+        console.print("  [3] Git 作者配置与核对（勾选本人身份 / 查看各仓库作者列表）")
+        console.print("  [4] Git HTTPS 登录账号密码配置")
         console.print(
-            f"  [6] 配置 / 切换 AI CLI 引擎（当前：{ai_status.label} · {ai_state}）"
+            f"  [5] AI CLI 引擎管理（当前：{ai_status.label} · {ai_state}）"
         )
-        console.print(f"  [7] 切换 Dry-Run 开关（当前：{'开启' if dry_run else '关闭'}）")
-        console.print(f"  [8] 修改当前考核月份（当前：{month}）")
-        console.print("  [9] 重新运行完整初始化向导")
+        console.print("  [6] 重新运行首次初始化向导")
         console.print("  [0] 返回主菜单")
 
         sub = Prompt.ask(
             "请选择",
-            choices=["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+            choices=["1", "2", "3", "4", "5", "6", "0"],
             default="0",
         )
         if sub == "0":
@@ -750,6 +771,17 @@ def run_settings_menu(
             save_config(config)
             console.print("[green]✓[/green] 仓库配置已保存。")
         elif sub == "3":
+            if view_authors_cb is not None:
+                console.print("\n[bold cyan]Git 作者配置与核对[/bold cyan]")
+                console.print("  [1] 自动探测 / 修改我的 Git 作者过滤")
+                console.print("  [2] 查看各仓库提交作者列表（核对命中情况）")
+                console.print("  [0] 返回系统设置")
+                a_pick = Prompt.ask("请选择", choices=["1", "2", "0"], default="1")
+                if a_pick == "2":
+                    view_authors_cb()
+                    continue
+                if a_pick == "0":
+                    continue
             configure_authors_interactive(console, config)
             config.configured = True
             save_config(config)
@@ -757,23 +789,7 @@ def run_settings_menu(
         elif sub == "4":
             configure_git_http_credentials(console, config)
         elif sub == "5":
-            configure_api_and_login_interactive(console, config)
-            config.configured = True
-            save_config(config)
-            api_mode = config.mode
-            console.print("[green]✓[/green] 小程序配置与登录态已保存。")
-        elif sub == "6":
             run_ai_provider_menu(console, config)
-        elif sub == "7":
-            dry_run = not dry_run
-            console.print(f"[green]✓[/green] Dry-Run 已{'开启' if dry_run else '关闭'}。")
-        elif sub == "8":
-            raw_m = Prompt.ask("请输入考核月份（格式 YYYY-MM）", default=month)
-            try:
-                month = validate_month_str(raw_m)
-                console.print(f"[green]✓[/green] 当前考核月份已更新为：{month}")
-            except ValueError as exc:
-                console.print(f"[red]{exc}[/red]")
-        elif sub == "9":
+        elif sub == "6":
             run_initial_setup_wizard(console, config)
             api_mode = config.mode

@@ -1,7 +1,7 @@
 """perf-copilot 主入口：交互式菜单 + CLI 参数模式。
 
 支持：
-- 双击 `点我生成绩效.bat` 启动简洁交互菜单
+- 双击 `点我启动助手.bat` 启动简洁交互菜单
 - 命令行模式：`python -m src.main --mode review|plan|both [--month YYYY-MM] [--dry-run] [--mock|--real]`
 
 【安全红线】
@@ -13,9 +13,11 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import io
 import json
 import sys
+from datetime import date
 from pathlib import Path
 from typing import Literal
 
@@ -52,6 +54,7 @@ from src.config import (
     get_next_month,
     load_config,
     save_config,
+    validate_date_str,
     validate_month_str,
 )
 from src.git_collector import GitCollector, GitCollectionResult, RepoAuthorsReport
@@ -68,6 +71,12 @@ from src.setup_wizard import (
     run_ai_provider_menu,
     run_initial_setup_wizard,
     run_settings_menu,
+)
+from src.task_progress import TaskChecklist
+from src.worklog import (
+    WorklogDraft,
+    generate_worklog_draft,
+    save_worklog_artifacts,
 )
 
 
@@ -267,6 +276,123 @@ def _print_plan_summary(
     console.print(table)
 
 
+def _print_worklog_summary(
+    console: Console,
+    draft: WorklogDraft,
+    artifacts: dict[str, Path],
+) -> None:
+    total_hours = round(sum(e.hours for e in draft.entries), 2)
+    console.print(
+        Panel(
+            f"[bold]周期范围[/bold]：{draft.start_date} ～ {draft.end_date}  |  "
+            f"[bold]人员[/bold]：{draft.employee_name or '[yellow]未设置[/yellow]'}\n"
+            f"[bold]考勤来源[/bold]：{draft.attendance_summary}\n"
+            f"[bold]日志统计[/bold]：共 [green]{len(draft.entries)}[/green] 条"
+            f"（Git依据 {draft.git_backed_count} / 上下文推测 {draft.inferred_count} / 加班 {draft.overtime_count}），"
+            f"合计 [green]{total_hours:g}h[/green]\n"
+            f"[bold]Excel文件[/bold]：{artifacts['xlsx']}",
+            title=f"[bold green]{draft.period_label} 每日工作日志生成完成[/bold green]",
+            border_style="green",
+        )
+    )
+
+    table = Table(box=box.ROUNDED, show_lines=True)
+    table.add_column("日期", style="cyan", no_wrap=True)
+    table.add_column("项目", style="bold", no_wrap=True)
+    table.add_column("起止时间", no_wrap=True)
+    table.add_column("依据", no_wrap=True)
+    table.add_column("拆解任务摘要")
+
+    preview_limit = 25
+    for e in draft.entries[:preview_limit]:
+        time_span = f"{e.start_time.split(' ')[-1]}-{e.end_time.split(' ')[-1]}"
+        if e.is_overtime:
+            time_span += " [yellow](加班)[/yellow]"
+        src_badge = "[green]Git[/green]" if e.source_type != "inferred" else "[yellow]推测[/yellow]"
+        compact_task = e.task.replace("\n", " / ")
+        if len(compact_task) > 76:
+            compact_task = compact_task[:73] + "..."
+        table.add_row(f"{e.work_date} {e.weekday}", e.project, time_span, src_badge, compact_task)
+
+    console.print(table)
+    if len(draft.entries) > preview_limit:
+        console.print(
+            f"[dim]... 终端仅展示前 {preview_limit} 条，完整 {len(draft.entries)} 条请打开 Excel 或 Markdown 预览文件查看。[/dim]"
+        )
+
+
+def _month_to_dates(month: str) -> tuple[date, date]:
+    year, mon = map(int, month.split("-"))
+    last_day = calendar.monthrange(year, mon)[1]
+    return date(year, mon, 1), date(year, mon, last_day)
+
+
+def run_worklog_flow(
+    config: AppConfig,
+    api_client: PerfApiClient,
+    console: Console,
+    *,
+    start_date: date,
+    end_date: date,
+    attendance_file: Path | None = None,
+    employee_name: str = "",
+    project_override: str = "",
+    ai_runner: BaseCliRunner | None = None,
+    provider_override: AiProvider | None = None,
+) -> WorklogDraft:
+    """执行「每日工作日志补写/生成」完整流程（实时任务清单 + 本地导出 .xlsx / .md / .tsv / .json）。"""
+    console.rule(
+        f"[bold green]开始生成每日工作日志（{start_date.isoformat()} ～ {end_date.isoformat()}）[/bold green]"
+    )
+
+    checklist = TaskChecklist(
+        console,
+        title=f"每日工作日志生成任务（{start_date.isoformat()} ～ {end_date.isoformat()}）",
+        border_style="green",
+        steps=[
+            ("git", "扫描 Git 仓库提交记录"),
+            ("attendance", "拉取个人考勤打卡数据"),
+            ("goals", "拉取参考月度绩效目标"),
+            ("slots", "按天与项目排期规划日志槽位"),
+            ("ai", "调用 AI CLI 生成每日拆解任务"),
+            ("export", "导出 Excel 工作日志"),
+        ],
+    )
+    artifacts: dict[str, Path] = {}
+    with checklist:
+        draft, git_result = generate_worklog_draft(
+            config,
+            api_client=api_client,
+            start_date=start_date,
+            end_date=end_date,
+            attendance_file=attendance_file,
+            employee_name_override=employee_name,
+            project_override=project_override,
+            ai_runner=ai_runner,
+            provider_override=provider_override,
+            checklist=checklist,
+        )
+        if draft.entries:
+            checklist.start("export")
+            artifacts = save_worklog_artifacts(config.output_dir_path, draft)
+            checklist.complete("export", detail=artifacts["xlsx"].name)
+
+    _print_git_summary(console, git_result)
+    if not draft.entries:
+        console.print(
+            Panel(
+                f"所选周期 {start_date.isoformat()} ～ {end_date.isoformat()} 未检测到出勤工作日，未生成日志条目。\n"
+                f"考勤来源：{draft.attendance_summary}",
+                title="无出勤记录",
+                border_style="yellow",
+            )
+        )
+        return draft
+
+    _print_worklog_summary(console, draft, artifacts)
+    return draft
+
+
 def _confirm_save_draft(
     console: Console,
     *,
@@ -308,31 +434,6 @@ def run_review_flow(
     """执行「当月绩效自评草稿」完整生成流程。"""
     console.rule(f"[bold cyan]开始生成 {month} 当月绩效自评草稿[/bold cyan]")
 
-    with console.status("[cyan]正在拉取当月绩效考核表与历史写作范例...[/cyan]"):
-        form = api_client.get_form_by_month(month)
-        history_examples = api_client.get_recent_history_forms(limit=2, exclude_month=month, max_month=month)
-    if form is None:
-        raise ApiClientError(f"未在绩效列表中找到 {month} 的考核表，请确认月份或小程序接口返回数据。")
-    console.print(
-        f"[green]✓[/green] 已加载考核表：{form.title}（共 {len(form.items)} 项指标，已加载 {len(history_examples)} 份历史参考）"
-    )
-
-    with console.status(f"[cyan]正在扫描本地 Git 仓库 {month} 提交记录...[/cyan]"):
-        git_result = GitCollector(config).collect_for_month(month)
-    _print_git_summary(console, git_result)
-
-    notes_text = load_notes(config.notes_file_path)
-    if notes_text:
-        console.print(f"[green]✓[/green] 已带入手动补充池：{config.notes_file_path.name}（{len(notes_text)} 字）")
-    else:
-        console.print("[dim]• 未检测到补充备注内容（notes.md 为空或不存在）[/dim]")
-
-    prompt = build_review_prompt(
-        form=form,
-        git_result=git_result,
-        notes_text=notes_text,
-        history_examples=history_examples,
-    )
     runner = (
         ai_runner
         or agy_runner
@@ -344,14 +445,57 @@ def run_review_flow(
     )
     provider_label = get_provider_label(runner.provider)
 
-    with console.status(f"[cyan]正在调用本地 {provider_label} 生成当月自评草稿（可能需要数十秒）...[/cyan]"):
-        draft = runner.generate_structured(prompt, ReviewDraft)
-    console.print(f"[green]✓[/green] {provider_label} 生成成功并通过 JSON 结构校验")
-
-    preview_md = render_review_preview_md(draft=draft, form=form, git_result=git_result)
-    json_path, kind_preview_path, latest_preview_path = _save_local_artifacts(
-        config.output_dir_path, month, "review", draft, preview_md
+    checklist = TaskChecklist(
+        console,
+        title=f"{month} 当月绩效自评草稿 · 执行进度",
+        border_style="cyan",
+        steps=[
+            ("form", "拉取当月绩效考核表与历史写作范例"),
+            ("git", f"扫描本地 Git 仓库 {month} 提交记录"),
+            ("notes", "读取手动补充备注（notes.md）"),
+            ("ai", f"调用 {provider_label} 生成当月自评草稿"),
+            ("save", "保存本地 JSON 草稿与 preview.md"),
+        ],
     )
+
+    with checklist:
+        checklist.start("form")
+        form = api_client.get_form_by_month(month)
+        history_examples = api_client.get_recent_history_forms(limit=2, exclude_month=month, max_month=month)
+        if form is None:
+            checklist.fail("form", detail=f"未找到 {month} 考核表")
+            raise ApiClientError(f"未在绩效列表中找到 {month} 的考核表，请确认月份或小程序接口返回数据。")
+        checklist.complete("form", detail=f"{len(form.items)} 项指标，{len(history_examples)} 份历史参考")
+
+        checklist.start("git")
+        git_result = GitCollector(config).collect_for_month(month)
+        checklist.complete("git", detail=f"{len(git_result.repos)} 个仓库，{git_result.total_commits} 条提交")
+
+        checklist.start("notes")
+        notes_text = load_notes(config.notes_file_path)
+        if notes_text:
+            checklist.complete("notes", detail=f"{len(notes_text)} 字")
+        else:
+            checklist.skip("notes", detail="为空或未创建")
+
+        prompt = build_review_prompt(
+            form=form,
+            git_result=git_result,
+            notes_text=notes_text,
+            history_examples=history_examples,
+        )
+        checklist.start("ai")
+        draft = runner.generate_structured(prompt, ReviewDraft)
+        checklist.complete("ai", detail="通过 JSON 结构校验")
+
+        checklist.start("save")
+        preview_md = render_review_preview_md(draft=draft, form=form, git_result=git_result)
+        json_path, kind_preview_path, latest_preview_path = _save_local_artifacts(
+            config.output_dir_path, month, "review", draft, preview_md
+        )
+        checklist.complete("save", detail=latest_preview_path.name)
+
+    _print_git_summary(console, git_result)
     _print_review_summary(console, draft, json_path, latest_preview_path)
     console.print(f"[dim]已同步归档：{kind_preview_path}[/dim]")
 
@@ -402,35 +546,6 @@ def run_plan_flow(
     target_month = get_next_month(base_month)
     console.rule(f"[bold magenta]开始生成 {target_month} 下月绩效目标草稿（参考 {base_month} 模板）[/bold magenta]")
 
-    with console.status("[cyan]正在拉取参考绩效表模板与历史范例...[/cyan]"):
-        template_form = api_client.get_latest_template_form(preferred_month=base_month)
-        history_examples = api_client.get_recent_history_forms(
-            limit=2,
-            exclude_month=template_form.month,
-            max_month=template_form.month,
-        )
-    console.print(
-        f"[green]✓[/green] 已加载参考模板：{template_form.title}（{template_form.month}，{len(template_form.items)} 项，另载入 {len(history_examples)} 份历史参考）"
-    )
-
-    with console.status(f"[cyan]正在扫描近 {config.git.plan_lookback_days} 天 Git 工作进展...[/cyan]"):
-        git_result = GitCollector(config).collect_recent()
-    _print_git_summary(console, git_result)
-
-    notes_text = load_notes(config.notes_file_path)
-    if notes_text:
-        console.print(f"[green]✓[/green] 已带入手动补充池：{config.notes_file_path.name}（{len(notes_text)} 字）")
-    else:
-        console.print("[dim]• 未检测到补充备注内容（notes.md 为空或不存在）[/dim]")
-
-    prompt = build_plan_prompt(
-        template_form=template_form,
-        target_month=target_month,
-        git_result=git_result,
-        notes_text=notes_text,
-        current_review=current_review,
-        history_examples=history_examples,
-    )
     runner = (
         ai_runner
         or agy_runner
@@ -442,14 +557,63 @@ def run_plan_flow(
     )
     provider_label = get_provider_label(runner.provider)
 
-    with console.status(f"[cyan]正在调用本地 {provider_label} 生成下月目标草稿（可能需要数十秒）...[/cyan]"):
-        draft = runner.generate_structured(prompt, PlanDraft)
-    console.print(f"[green]✓[/green] {provider_label} 生成成功并通过权重总和(=100)与 JSON 结构校验")
-
-    preview_md = render_plan_preview_md(draft=draft, template_form=template_form, git_result=git_result)
-    json_path, kind_preview_path, latest_preview_path = _save_local_artifacts(
-        config.output_dir_path, target_month, "plan", draft, preview_md
+    checklist = TaskChecklist(
+        console,
+        title=f"{target_month} 下月绩效目标草稿 · 执行进度",
+        border_style="magenta",
+        steps=[
+            ("template", "拉取参考绩效表模板与历史范例"),
+            ("git", f"扫描近 {config.git.plan_lookback_days} 天 Git 工作进展"),
+            ("notes", "读取手动补充备注（notes.md）"),
+            ("ai", f"调用 {provider_label} 生成下月目标草稿"),
+            ("save", "保存本地 JSON 草稿与 preview.md"),
+        ],
     )
+
+    with checklist:
+        checklist.start("template")
+        template_form = api_client.get_latest_template_form(preferred_month=base_month)
+        history_examples = api_client.get_recent_history_forms(
+            limit=2,
+            exclude_month=template_form.month,
+            max_month=template_form.month,
+        )
+        checklist.complete(
+            "template",
+            detail=f"{template_form.month} 模板，{len(history_examples)} 份历史参考",
+        )
+
+        checklist.start("git")
+        git_result = GitCollector(config).collect_recent()
+        checklist.complete("git", detail=f"{len(git_result.repos)} 个仓库，{git_result.total_commits} 条提交")
+
+        checklist.start("notes")
+        notes_text = load_notes(config.notes_file_path)
+        if notes_text:
+            checklist.complete("notes", detail=f"{len(notes_text)} 字")
+        else:
+            checklist.skip("notes", detail="为空或未创建")
+
+        prompt = build_plan_prompt(
+            template_form=template_form,
+            target_month=target_month,
+            git_result=git_result,
+            notes_text=notes_text,
+            current_review=current_review,
+            history_examples=history_examples,
+        )
+        checklist.start("ai")
+        draft = runner.generate_structured(prompt, PlanDraft)
+        checklist.complete("ai", detail="权重合计 100% 校验通过")
+
+        checklist.start("save")
+        preview_md = render_plan_preview_md(draft=draft, template_form=template_form, git_result=git_result)
+        json_path, kind_preview_path, latest_preview_path = _save_local_artifacts(
+            config.output_dir_path, target_month, "plan", draft, preview_md
+        )
+        checklist.complete("save", detail=latest_preview_path.name)
+
+    _print_git_summary(console, git_result)
     _print_plan_summary(console, draft, json_path, latest_preview_path)
     console.print(f"[dim]已同步归档：{kind_preview_path}[/dim]")
 
@@ -565,12 +729,17 @@ def execute_mode(
     config: AppConfig,
     console: Console,
     *,
-    mode: Literal["review", "plan", "both"],
+    mode: Literal["review", "plan", "both", "worklog"],
     month: str,
     dry_run: bool,
     api_mode_override: str | None = None,
     provider_override: AiProvider | None = None,
     interactive_recovery: bool = False,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    attendance_file: Path | None = None,
+    employee_name: str = "",
+    project_override: str = "",
 ) -> int:
     """按指定模式执行任务并返回退出码。"""
     active_provider: AiProvider = provider_override or config.ai.provider
@@ -640,6 +809,23 @@ def execute_mode(
                     current_review=review_draft,
                     provider_override=active_provider,
                 )
+            elif mode == "worklog":
+                eff_start, eff_end = (
+                    (start_date, end_date)
+                    if (start_date is not None and end_date is not None)
+                    else _month_to_dates(month)
+                )
+                run_worklog_flow(
+                    config,
+                    api_client,
+                    console,
+                    start_date=eff_start,
+                    end_date=eff_end,
+                    attendance_file=attendance_file,
+                    employee_name=employee_name,
+                    project_override=project_override,
+                    provider_override=active_provider,
+                )
             else:
                 raise ValueError(f"不支持的模式: {mode}")
             return 0
@@ -665,8 +851,222 @@ def execute_mode(
 
 
 # ============================================================
-# 交互式菜单（双击 点我生成绩效.bat 进入）
+# 交互式菜单（双击 点我启动助手.bat 进入）
 # ============================================================
+
+
+def _run_perf_submenu(
+    config: AppConfig,
+    console: Console,
+    *,
+    month: str,
+    dry_run: bool,
+    api_mode: str,
+    provider_override: AiProvider | None,
+) -> tuple[str, bool]:
+    """二级菜单：[1] 绩效管理。"""
+    while True:
+        next_month = get_next_month(month)
+        dry_label = "[bold blue]开启（仅本地预览）[/bold blue]" if dry_run else "[dim]关闭（确认 y 后存草稿）[/dim]"
+        console.print()
+        console.print(
+            Panel(
+                f"考核月份：[bold cyan]{month}[/bold cyan]（下月目标对应：[bold magenta]{next_month}[/bold magenta]）  |  Dry-Run：{dry_label}\n"
+                "[dim]安全承诺：仅保存草稿，绝不调用正式提交/审批接口；写入前必经 preview.md 预览与 y 确认。[/dim]",
+                title="[bold cyan]绩效管理[/bold cyan]",
+                border_style="cyan",
+            )
+        )
+        console.print("  [bold cyan][1][/bold cyan] 生成当月绩效自评草稿")
+        console.print("  [bold magenta][2][/bold magenta] 生成下月绩效目标草稿")
+        console.print("  [bold green][3][/bold green] 一次性生成「当月自评 + 下月目标」")
+        console.print(f"  [dim][4] 修改当前考核月份（当前：{month}）[/dim]")
+        console.print(f"  [dim][5] 切换 Dry-Run 仅预览开关（当前：{'开启' if dry_run else '关闭'}）[/dim]")
+        console.print("  [dim][0] 返回主菜单[/dim]")
+
+        sub = Prompt.ask("请选择", choices=["1", "2", "3", "4", "5", "0"], default="1")
+        if sub == "0":
+            return month, dry_run
+        if sub == "1":
+            execute_mode(
+                config,
+                console,
+                mode="review",
+                month=month,
+                dry_run=dry_run,
+                api_mode_override=api_mode,
+                provider_override=provider_override,
+                interactive_recovery=True,
+            )
+        elif sub == "2":
+            execute_mode(
+                config,
+                console,
+                mode="plan",
+                month=month,
+                dry_run=dry_run,
+                api_mode_override=api_mode,
+                provider_override=provider_override,
+                interactive_recovery=True,
+            )
+        elif sub == "3":
+            execute_mode(
+                config,
+                console,
+                mode="both",
+                month=month,
+                dry_run=dry_run,
+                api_mode_override=api_mode,
+                provider_override=provider_override,
+                interactive_recovery=True,
+            )
+        elif sub == "4":
+            raw_m = Prompt.ask("请输入考核月份（格式 YYYY-MM）", default=month)
+            try:
+                month = validate_month_str(raw_m)
+                console.print(f"[green]✓[/green] 当前考核月份已更新为：{month}")
+            except ValueError as exc:
+                console.print(f"[red]{exc}[/red]")
+        elif sub == "5":
+            dry_run = not dry_run
+            console.print(f"[green]✓[/green] Dry-Run 已{'开启（仅本地预览）' if dry_run else '关闭（确认 y 后保存草稿）'}。")
+
+
+def _run_worklog_submenu(
+    config: AppConfig,
+    console: Console,
+    *,
+    month: str,
+    dry_run: bool,
+    api_mode: str,
+    provider_override: AiProvider | None,
+) -> None:
+    """二级菜单：[2] 工作日志。"""
+    while True:
+        style_label = "极简单行（12~38字）" if config.worklog.style == "concise" else "精炼短点（20~60字）"
+        att_ep_ready = bool(config.api.endpoints.attendance_records.path.strip())
+        att_label = "[green]已对接小程序考勤[/green]" if att_ep_ready else "[yellow]未抓包（按工作日/提交推断）[/yellow]"
+        console.print()
+        console.print(
+            Panel(
+                f"默认项目：[bold]{config.worklog.default_project or (config.git.repos[0].effective_project_name() if config.git.repos else 'MES')}[/bold]  |  "
+                f"日志风格：[bold cyan]{style_label}[/bold cyan]  |  考勤来源：{att_label}",
+                title="[bold bright_green]工作日志[/bold bright_green]",
+                border_style="green",
+            )
+        )
+        console.print(f"  [bold bright_green][1][/bold bright_green] 生成整月工作日志（默认 {month}，可输入其他月份）")
+        console.print("  [bold cyan][2][/bold cyan] 按自定义起止日期补写日志（支持跨月，如 2026-10-01 ～ 2026-12-31）")
+        console.print(f"  [dim][3] 切换日志写作风格（当前：{style_label}）[/dim]")
+        console.print("  [dim][0] 返回主菜单[/dim]")
+
+        sub = Prompt.ask("请选择", choices=["1", "2", "3", "0"], default="1")
+        if sub == "0":
+            return
+        if sub == "3":
+            config.worklog.style = "balanced" if config.worklog.style == "concise" else "concise"
+            save_config(config)
+            new_label = "极简单行（12~38字）" if config.worklog.style == "concise" else "精炼短点（20~60字）"
+            console.print(f"[green]✓[/green] 日志写作风格已切换为：{new_label}")
+            continue
+
+        m_start, m_end = _month_to_dates(month)
+        wl_start, wl_end = m_start, m_end
+        if sub == "1":
+            try:
+                target_m = validate_month_str(Prompt.ask("目标月份（YYYY-MM）", default=month))
+                wl_start, wl_end = _month_to_dates(target_m)
+            except ValueError as exc:
+                console.print(f"[red]{exc}[/red]")
+                continue
+        elif sub == "2":
+            try:
+                raw_s = Prompt.ask("开始日期（YYYY-MM-DD）", default=m_start.isoformat())
+                raw_e = Prompt.ask("结束日期（YYYY-MM-DD）", default=m_end.isoformat())
+                wl_start = validate_date_str(raw_s)
+                wl_end = validate_date_str(raw_e)
+                if wl_end < wl_start:
+                    console.print("[red]结束日期不能早于开始日期。[/red]")
+                    continue
+            except ValueError as exc:
+                console.print(f"[red]{exc}[/red]")
+                continue
+
+        att_file_path: Path | None = None
+        if (
+            api_mode == "real"
+            and not config.api.endpoints.attendance_records.path.strip()
+            and not config.worklog.attendance_file.strip()
+        ):
+            console.print(
+                "[yellow]提示：当前尚未抓包接入小程序考勤打卡接口，本次将按「工作日 08:40-17:30 + 晚间/周末 Git 提交」推断工时。[/yellow]"
+            )
+            console.print(
+                "[dim]如需使用真实打卡时间，可回主菜单选 [3] 小程序登录与抓包，或把本地考勤 .json/.csv 拖入下方：[/dim]"
+            )
+            raw_att = Prompt.ask("本地打卡文件路径（直接回车跳过并继续生成）", default="").strip().strip('"').strip("'")
+            if raw_att:
+                att_file_path = Path(raw_att).expanduser().resolve()
+
+        execute_mode(
+            config,
+            console,
+            mode="worklog",
+            month=month,
+            dry_run=dry_run,
+            api_mode_override=api_mode,
+            provider_override=provider_override,
+            interactive_recovery=True,
+            start_date=wl_start,
+            end_date=wl_end,
+            attendance_file=att_file_path,
+        )
+
+
+def _run_miniapp_submenu(
+    config: AppConfig,
+    console: Console,
+    *,
+    api_mode: str,
+    api_mode_forced: bool,
+) -> str:
+    """二级菜单：[3] 小程序登录与抓包。"""
+    while True:
+        mode_badge = "[bold yellow]MOCK（本地样本）[/bold yellow]" if api_mode == "mock" else "[bold green]REAL（真实接口）[/bold green]"
+        att_ep_ready = bool(config.api.endpoints.attendance_records.path.strip())
+        att_badge = "[green]已对接[/green]" if att_ep_ready else "[dim]未抓包[/dim]"
+        console.print()
+        console.print(
+            Panel(
+                f"当前模式：{mode_badge}  |  考勤打卡接口：{att_badge}\n"
+                f"后端地址：{config.effective_api_base_url}",
+                title="[bold yellow]小程序登录与抓包[/bold yellow]",
+                border_style="yellow",
+            )
+        )
+        console.print("  [bold yellow][1][/bold yellow] 一键启动内置抓包录制（刷新 Token / 接入绩效或考勤接口）")
+        console.print("  [dim][2] 导入已有的 .har / .jsonl 抓包文件[/dim]")
+        console.print("  [dim][3] 手动配置小程序模式（Mock / Real）与 Token / Cookie[/dim]")
+        console.print("  [dim][0] 返回主菜单[/dim]")
+
+        sub = Prompt.ask("请选择", choices=["1", "2", "3", "0"], default="1")
+        if sub == "0":
+            return api_mode
+        if sub == "1":
+            run_live_capture_and_import(console, config)
+            if not api_mode_forced:
+                api_mode = config.mode
+        elif sub == "2":
+            import_capture_interactive(console, config)
+            if not api_mode_forced:
+                api_mode = config.mode
+        elif sub == "3":
+            configure_api_and_login_interactive(console, config)
+            config.configured = True
+            save_config(config)
+            if not api_mode_forced:
+                api_mode = config.mode
+            console.print("[green]✓[/green] 小程序配置与登录态已保存。")
 
 
 def run_interactive_menu(
@@ -702,93 +1102,80 @@ def run_interactive_menu(
         if not api_mode_forced:
             api_mode = config.mode
 
+    def _view_authors_cb() -> None:
+        with console.status(f"[cyan]正在扫描各仓库 {month} 提交作者列表...[/cyan]"):
+            author_reports = GitCollector(config).list_authors(month=month)
+        _print_authors_report(console, author_reports, period_desc=f"{month} 全月")
+
     while True:
-        next_month = get_next_month(month)
-        notes_exists = config.notes_file_path.is_file()
-        mode_badge = "[bold yellow]MOCK（本地样本）[/bold yellow]" if api_mode == "mock" else "[bold green]REAL（真实接口）[/bold green]"
-        dry_badge = "[bold blue]开启（仅生成本地预览）[/bold blue]" if dry_run else "[bold white]关闭（确认 y 后保存草稿）[/bold white]"
         active_provider: AiProvider = provider_override or config.ai.provider
         ai_status = detect_provider(active_provider, config.ai)
+        ai_short = get_provider_spec(active_provider).short_name
         ai_badge = (
-            f"[bold green]{ai_status.label}（已就绪）[/bold green]"
+            f"[bold green]{ai_short}（就绪）[/bold green]"
             if ai_status.installed
-            else f"[bold yellow]{ai_status.label}（未安装）[/bold yellow]"
+            else f"[bold yellow]{ai_short}（未安装）[/bold yellow]"
         )
 
+        att_ep_ready = bool(config.api.endpoints.attendance_records.path.strip())
+        if api_mode == "mock":
+            miniapp_badge = "[bold yellow]Mock 本地样本[/bold yellow]"
+        elif not config.secrets.has_credentials():
+            miniapp_badge = "[bold yellow]未登录[/bold yellow]"
+        else:
+            att_part = "考勤 ✓" if att_ep_ready else "考勤未抓包"
+            miniapp_badge = f"[bold green]已连接[/bold green] [dim]（绩效 ✓ · {att_part}）[/dim]"
+
+        proj_names = list(dict.fromkeys(r.effective_project_name() for r in config.git.repos))
+        if config.git.repos:
+            proj_preview = " / ".join(proj_names[:3]) + (" 等" if len(proj_names) > 3 else "")
+            repo_badge = f"[bold]{len(config.git.repos)} 个[/bold] [dim]（{proj_preview}）[/dim]"
+        else:
+            repo_badge = "[yellow]未配置[/yellow]"
+
         status_text = (
-            f"当前考核月份：[bold cyan]{month}[/bold cyan]（下月目标对应：[bold magenta]{next_month}[/bold magenta]）\n"
-            f"API 连接模式：{mode_badge}  |  Dry-Run：{dry_badge}\n"
-            f"AI CLI 引擎：{ai_badge}\n"
-            f"已配置仓库数：[bold]{len(config.git.repos)}[/bold] 个  |  "
-            f"作者过滤：[bold]{', '.join(config.git.authors) if config.git.authors else '自动'}[/bold]  |  "
-            f"补充备注：{'[green]已就绪[/green]' if notes_exists else '[dim]未创建[/dim]'}\n"
-            "[dim]安全承诺：仅保存草稿，绝不调用正式提交/审批接口；写入前必经 preview.md 预览与 y 确认。[/dim]"
+            f"小程序：{miniapp_badge}  |  AI 引擎：{ai_badge}\n"
+            f"代码仓库：{repo_badge}  |  当前月份：[bold cyan]{month}[/bold cyan]"
         )
 
         console.print()
-        console.print(Panel(status_text, title="[bold]perf-copilot · 本地绩效草稿生成工具[/bold]", border_style="bright_blue"))
-        console.print("  [bold cyan][1][/bold cyan] 生成当月绩效自评草稿")
-        console.print("  [bold magenta][2][/bold magenta] 生成下月绩效目标草稿")
-        console.print("  [bold green][3][/bold green] 一次性生成「当月自评 + 下月目标」")
-        console.print("  [dim][4] 交互式配置与登录管理（仓库 / 作者 / AI 引擎 / 小程序登录 / 月份）[/dim]")
-        console.print("  [dim][5] 查看各仓库提交作者列表（核对多人协作作者过滤）[/dim]")
-        console.print("  [bold yellow][6][/bold yellow] [yellow]一键内置抓包对接微信小程序接口（自动录制并导入）[/yellow]")
+        console.print(Panel(status_text, title="[bold]perf-copilot · 绩效与工作日志助手[/bold]", border_style="bright_blue"))
+        console.print("  [bold cyan][1][/bold cyan] 绩效管理          [dim]（当月自评 / 下月目标）[/dim]")
+        console.print("  [bold bright_green][2][/bold bright_green] 工作日志          [dim]（按月 / 自定义日期补写导出 Excel）[/dim]")
+        console.print("  [bold yellow][3][/bold yellow] 小程序登录与抓包  [dim]（刷新 Token / 接入绩效与考勤接口）[/dim]")
+        console.print("  [dim][4] 系统设置          （仓库与项目映射 / Git 作者 / AI 引擎 / 偏好）[/dim]")
         console.print("  [dim][0] 退出[/dim]")
         console.print()
 
-        choice = Prompt.ask("请选择操作", choices=["1", "2", "3", "4", "5", "6", "0"], default="1")
+        choice = Prompt.ask("请选择模块", choices=["1", "2", "3", "4", "0"], default="1")
         if choice == "0":
             console.print("[dim]已退出 perf-copilot，再见。[/dim]")
             return 0
         if choice == "1":
-            execute_mode(
+            month, dry_run = _run_perf_submenu(
                 config,
                 console,
-                mode="review",
                 month=month,
                 dry_run=dry_run,
-                api_mode_override=api_mode,
+                api_mode=api_mode,
                 provider_override=provider_override,
-                interactive_recovery=True,
             )
         elif choice == "2":
-            execute_mode(
+            _run_worklog_submenu(
                 config,
                 console,
-                mode="plan",
                 month=month,
                 dry_run=dry_run,
-                api_mode_override=api_mode,
+                api_mode=api_mode,
                 provider_override=provider_override,
-                interactive_recovery=True,
             )
         elif choice == "3":
-            execute_mode(
+            api_mode = _run_miniapp_submenu(
                 config,
                 console,
-                mode="both",
-                month=month,
-                dry_run=dry_run,
-                api_mode_override=api_mode,
-                provider_override=provider_override,
-                interactive_recovery=True,
+                api_mode=api_mode,
+                api_mode_forced=api_mode_forced,
             )
-        elif choice == "5":
-            with console.status(f"[cyan]正在扫描各仓库 {month} 提交作者列表...[/cyan]"):
-                author_reports = GitCollector(config).list_authors(month=month)
-            _print_authors_report(console, author_reports, period_desc=f"{month} 全月")
-        elif choice == "6":
-            console.print("\n[bold cyan]对接公司微信小程序接口[/bold cyan]")
-            console.print("  [1] 一键启动内置抓包录制（推荐，无需外部抓包软件）")
-            console.print("  [2] 导入已有的 .har / .jsonl 抓包文件")
-            console.print("  [0] 返回主菜单")
-            cap_choice = Prompt.ask("请选择", choices=["1", "2", "0"], default="1")
-            if cap_choice == "1":
-                run_live_capture_and_import(console, config)
-            elif cap_choice == "2":
-                import_capture_interactive(console, config)
-            if not api_mode_forced:
-                api_mode = config.mode
         elif choice == "4":
             month, dry_run, api_mode = run_settings_menu(
                 console,
@@ -796,7 +1183,10 @@ def run_interactive_menu(
                 month=month,
                 dry_run=dry_run,
                 api_mode=api_mode,
+                view_authors_cb=_view_authors_cb,
             )
+            if api_mode_forced:
+                api_mode = initial_api_mode
 
 
 # ============================================================
@@ -811,14 +1201,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["review", "plan", "both"],
+        choices=["review", "plan", "both", "worklog"],
         default=None,
-        help="生成模式：review（当月自评）| plan（下月目标）| both（两者连续生成）；省略则进入交互式菜单",
+        help="生成模式：review（当月自评）| plan（下月目标）| both（两者连续）| worklog（每日工作日志）；省略则进入交互式菜单",
     )
     parser.add_argument(
         "--month",
         default=None,
-        help="考核基准月份（YYYY-MM，默认当前月份；plan 模式将基于该月模板生成下月目标）",
+        help="考核基准月份（YYYY-MM，默认当前月份；plan 模式将基于该月模板生成下月目标；worklog 模式默认生成该整月日志）",
+    )
+    parser.add_argument(
+        "--start-date",
+        default=None,
+        help="worklog 模式自定义开始日期（YYYY-MM-DD，需与 --end-date 配合使用或仅指定开始日期截止至月底）",
+    )
+    parser.add_argument(
+        "--end-date",
+        default=None,
+        help="worklog 模式自定义结束日期（YYYY-MM-DD）",
+    )
+    parser.add_argument(
+        "--attendance-file",
+        default=None,
+        help="worklog 模式可选：指定本地考勤打卡记录文件（.json 或 .csv）",
+    )
+    parser.add_argument(
+        "--employee-name",
+        default="",
+        help="worklog 模式可选：覆盖工作日志表中的「人员」姓名",
+    )
+    parser.add_argument(
+        "--project",
+        default="",
+        help="worklog 模式可选：覆盖默认「项目」名称（如 MES / WMS / 成都诊断ERP）",
     )
     parser.add_argument(
         "--dry-run",
@@ -925,6 +1340,21 @@ def main(argv: list[str] | None = None) -> int:
             provider_override=args.provider,
         )
 
+    start_dt: date | None = None
+    end_dt: date | None = None
+    if args.start_date or args.end_date:
+        try:
+            m_start, m_end = _month_to_dates(month)
+            start_dt = validate_date_str(args.start_date) if args.start_date else m_start
+            end_dt = validate_date_str(args.end_date) if args.end_date else m_end
+            if end_dt < start_dt:
+                raise ValueError(f"结束日期 {end_dt.isoformat()} 不能早于开始日期 {start_dt.isoformat()}")
+        except ValueError as exc:
+            console.print(Panel(str(exc), title="日期参数错误", border_style="red"))
+            return 1
+
+    attendance_file = Path(args.attendance_file).expanduser().resolve() if args.attendance_file else None
+
     return execute_mode(
         config,
         console,
@@ -934,6 +1364,11 @@ def main(argv: list[str] | None = None) -> int:
         api_mode_override=api_mode,
         provider_override=args.provider,
         interactive_recovery=False,
+        start_date=start_dt,
+        end_date=end_dt,
+        attendance_file=attendance_file,
+        employee_name=args.employee_name,
+        project_override=args.project,
     )
 
 

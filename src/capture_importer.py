@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -320,6 +321,55 @@ def sanitize_captured_request(req: CapturedRequest) -> dict[str, Any]:
     }
 
 
+def _templatize_attendance_value(key: str, value: Any) -> Any:
+    """将抓包捕获到的具体月份/起止日期值自动替换为可复用占位符（{month}/{year}/{month_num}/{start_date}/{end_date}）。"""
+    if isinstance(value, dict):
+        return {k: _templatize_attendance_value(k, v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_templatize_attendance_value(key, v) for v in value]
+    if value is None:
+        return value
+
+    low_k = key.lower()
+    s = str(value).strip()
+    if re.fullmatch(r"20\d{2}-(0[1-9]|1[0-2])", s):
+        return "{month}"
+    if re.fullmatch(r"20\d{2}/(0[1-9]|1[0-2])", s):
+        return "{year}/{month_num}"
+    if re.fullmatch(r"20\d{2}-(0[1-9]|1[0-2])-01(?:\s+00:00:00)?", s):
+        return "{start_date}" + (" 00:00:00" if "00:00:00" in s else "")
+    if re.fullmatch(r"20\d{2}-(0[1-9]|1[0-2])-(28|29|30|31)(?:\s+23:59:59)?", s):
+        return "{end_date}" + (" 23:59:59" if "23:59:59" in s else "")
+    if ("year" in low_k or low_k == "nf") and re.fullmatch(r"20\d{2}", s):
+        return "{year}"
+    if ("month" in low_k or low_k == "yf") and re.fullmatch(r"0?[1-9]|1[0-2]", s):
+        return "{month_num}" if len(s) == 2 and s.startswith("0") else "{month_no_zero}"
+    if "userid" in low_k or "user_id" in low_k:
+        return "{user_id}"
+    return value
+
+
+def build_attendance_endpoint_from_capture(req: CapturedRequest) -> EndpointConfig:
+    """将抓包捕获到的考勤打卡请求转换为带月份占位符的 EndpointConfig。"""
+    method = req.method if req.method in ("GET", "POST", "PUT", "PATCH") else "POST"
+    query_tpl = {
+        k: str(_templatize_attendance_value(k, v))
+        for k, v in (req.query_params or {}).items()
+    }
+    body_tpl: dict[str, Any] = {}
+    if isinstance(req.request_body, dict):
+        body_tpl = {
+            k: _templatize_attendance_value(k, v)
+            for k, v in req.request_body.items()
+        }
+    return EndpointConfig(
+        method=method,
+        path=req.path,
+        query_template=query_tpl,
+        body_template=body_tpl,
+    )
+
+
 def _clean_path_input(raw: str) -> str:
     s = raw.strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
@@ -405,9 +455,10 @@ def import_capture_interactive(
     if has_preconfigured_endpoints and auth_candidates:
         console.print()
         console.print("[bold green]检测到当前已预置公司小程序接口路径，且本次已抓到你的登录态：[/bold green]")
-        console.print("  [1] 一键仅提取并更新我的登录态（Token / Cookie）并切换为 REAL 模式（推荐，保留预置接口路径）")
-        console.print("  [2] 完整映射接口路径（手动挑选列表 / 详情 / 保存草稿接口）")
-        quick_choice = Prompt.ask("请选择导入方式", choices=["1", "2"], default="1")
+        console.print("  [1] 一键仅提取并更新我的登录态（Token / Cookie）并切换为 REAL 模式（保留预置接口路径）")
+        console.print("  [2] 仅导入【月度考勤/打卡记录查询】接口（同时刷新登录态，保留预置绩效接口）")
+        console.print("  [3] 完整映射接口路径（手动挑选列表 / 详情 / 保存草稿 / 考勤打卡接口）")
+        quick_choice = Prompt.ask("请选择导入方式", choices=["1", "2", "3"], default="1")
         if quick_choice == "1":
             anchor_req = auth_candidates[-1]
             env_updates = extract_auth_from_headers(anchor_req.request_headers)
@@ -434,12 +485,61 @@ def import_capture_interactive(
                     f"• 后端地址：{anchor_req.base_url}\n"
                     f"• 登录态（已写入 .env）：Token={mask_secret(config.secrets.token)} | Cookie={mask_secret(config.secrets.cookie)}\n"
                     "• 模式已切换为：[bold green]REAL（真实接口）[/bold green]，预置接口路径保持不变。\n"
-                    "现在直接返回主菜单选 [1] / [2] / [3] 即可生成绩效！",
+                    "现在直接返回主菜单选 [1] 绩效管理 或 [2] 工作日志 即可使用！",
                     title="登录态一键更新成功",
                     border_style="green",
                 )
             )
             return spec_path
+
+        if quick_choice == "2":
+            att_req: CapturedRequest | None = None
+            while True:
+                raw_idx = Prompt.ask(
+                    f"请选择【月度考勤/打卡记录查询】接口编号（1-{len(requests_list)}，输入 q 取消）",
+                    default="",
+                ).strip()
+                if not raw_idx or raw_idx.lower() == "q":
+                    return None
+                if raw_idx.isdigit() and 1 <= int(raw_idx) <= len(requests_list):
+                    att_req = requests_list[int(raw_idx) - 1]
+                    break
+                console.print("[red]编号无效，请重新输入。[/red]")
+
+            att_ep = build_attendance_endpoint_from_capture(att_req)
+            config.api.endpoints.attendance_records = att_ep
+            env_updates = extract_auth_from_headers(att_req.request_headers)
+            if att_req.base_url == config.api.base_url or not config.secrets.has_credentials():
+                env_updates["PERF_API_BASE_URL"] = att_req.base_url
+            if env_updates:
+                update_env_file(config.env_file_path, env_updates)
+                reload_secrets(config)
+            config.mode = "real"
+            config.configured = True
+            save_config(config)
+
+            att_spec_path = config.output_dir_path / "captured_attendance_spec.json"
+            att_spec_path.parent.mkdir(parents=True, exist_ok=True)
+            att_spec_payload = {
+                "captured_at": datetime.now().isoformat(timespec="seconds"),
+                "source_file": str(capture_file),
+                "templatized_endpoint": att_ep.model_dump(mode="json"),
+                "raw_sample": sanitize_captured_request(att_req),
+            }
+            att_spec_path.write_text(json.dumps(att_spec_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            console.print(
+                Panel(
+                    f"[bold green]✓ 已导入小程序考勤打卡接口！[/bold green]\n"
+                    f"• 接口：{att_ep.method} {att_ep.path}\n"
+                    f"• Query 模板：{att_ep.query_template or '无'}\n"
+                    f"• Body 模板：{att_ep.body_template or '无'}\n"
+                    f"• 脱敏考勤样本已保存至：[underline]{att_spec_path}[/underline]\n"
+                    "[dim]提示：如果首次拉取考勤字段未能自动识别，把这个脱敏样本路径发给助手即可秒级对齐！[/dim]",
+                    title="考勤打卡接口接入成功",
+                    border_style="green",
+                )
+            )
+            return att_spec_path
 
     def _pick(prompt_label: str, *, required: bool = False) -> CapturedRequest | None:
         while True:
@@ -462,12 +562,15 @@ def import_capture_interactive(
     detail_req = _pick("请选择【单月绩效详情查询】接口编号")
     review_draft_req = _pick("可选：请选择【保存自评草稿】接口编号（切勿选提交/审批接口）")
     plan_draft_req = _pick("可选：请选择【保存下月目标草稿】接口编号（切勿选提交/审批接口）")
+    attendance_req = _pick("可选：请选择【月度考勤/打卡记录查询】接口编号")
 
     selected: dict[str, CapturedRequest] = {}
     if list_req:
         selected["list_forms"] = list_req
     if detail_req:
         selected["get_form_detail"] = detail_req
+    if attendance_req:
+        selected["attendance_records"] = attendance_req
 
     # 安全红线校验写接口
     for key, req in (("save_review_draft", review_draft_req), ("save_plan_draft", plan_draft_req)):
@@ -505,7 +608,24 @@ def import_capture_interactive(
     # 3. 更新 config.yaml 的接口地址与端点路径
     config.api.base_url = anchor_req.base_url
     for ep_name, req in selected.items():
-        if req.method in ("GET", "POST", "PUT", "PATCH"):
+        if ep_name == "attendance_records":
+            config.api.endpoints.attendance_records = build_attendance_endpoint_from_capture(req)
+            att_spec_path = config.output_dir_path / "captured_attendance_spec.json"
+            att_spec_path.parent.mkdir(parents=True, exist_ok=True)
+            att_spec_path.write_text(
+                json.dumps(
+                    {
+                        "captured_at": datetime.now().isoformat(timespec="seconds"),
+                        "source_file": str(capture_file),
+                        "templatized_endpoint": config.api.endpoints.attendance_records.model_dump(mode="json"),
+                        "raw_sample": sanitize_captured_request(req),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        elif req.method in ("GET", "POST", "PUT", "PATCH"):
             setattr(config.api.endpoints, ep_name, EndpointConfig(method=req.method, path=req.path))
 
     if Confirm.ask("是否现在将默认模式切换为 REAL（真实接口）？", default=False):

@@ -56,6 +56,7 @@ class CommitRecord(BaseModel):
     """单条 Git 提交记录。"""
 
     repo_name: str
+    project_name: str = ""
     short_hash: str
     committed_at: str
     author_name: str
@@ -71,6 +72,7 @@ class RepoGitReport(BaseModel):
     """单个仓库的扫描统计结果。"""
 
     repo_name: str
+    project_name: str = ""
     repo_path: str
     source_type: str = "local"
     branch: str = ""
@@ -403,6 +405,7 @@ def _parse_git_log_output(
     raw_stdout: str,
     repo_name: str,
     stat_mode: str,
+    project_name: str = "",
 ) -> list[CommitRecord]:
     """解析 git log 输出，同时兼容 --numstat（含增删行）与 --name-status（无 blob 轻量文件列表）。"""
     commits: list[CommitRecord] = []
@@ -459,6 +462,7 @@ def _parse_git_log_output(
         commits.append(
             CommitRecord(
                 repo_name=repo_name,
+                project_name=project_name,
                 short_hash=short_hash,
                 committed_at=committed_at,
                 author_name=author_name,
@@ -477,6 +481,7 @@ class _ResolvedRepoTarget(BaseModel):
     """展开后的单个待扫描仓库目标（支持本地单仓、发现的子仓、远程缓存裸仓）。"""
 
     repo_name: str
+    project_name: str = ""
     repo_path: Path | None = None
     source_type: str = "local"
     repo_location: str = ""
@@ -494,6 +499,25 @@ class GitCollector:
         """采集指定自然月（YYYY-MM）的所有已配置仓库提交记录。"""
         since, until = get_month_date_range(month)
         return self._collect_range(period_label=f"{month} 全月", since=since, until=until)
+
+    def collect_for_date_range(
+        self,
+        start_date: date,
+        end_date: date,
+        *,
+        period_label: str | None = None,
+        max_commits_override: int | None = None,
+    ) -> GitCollectionResult:
+        """采集指定起止日期范围 [start_date, end_date] 内的全部提交记录（供每日工作日志使用）。"""
+        since = f"{start_date.isoformat()} 00:00:00"
+        until = f"{end_date.isoformat()} 23:59:59"
+        label = period_label or f"{start_date.isoformat()} ~ {end_date.isoformat()}"
+        return self._collect_range(
+            period_label=label,
+            since=since,
+            until=until,
+            max_commits_override=max_commits_override,
+        )
 
     def collect_recent(self, days: int | None = None, end_date: date | None = None) -> GitCollectionResult:
         """采集最近 N 天的提交记录（用于下月目标规划参考）。"""
@@ -519,10 +543,24 @@ class GitCollector:
             reports.append(self._list_authors_for_target(target, since=since, until=until))
         return reports
 
-    def _collect_range(self, period_label: str, since: str, until: str) -> GitCollectionResult:
+    def _collect_range(
+        self,
+        period_label: str,
+        since: str,
+        until: str,
+        *,
+        max_commits_override: int | None = None,
+    ) -> GitCollectionResult:
         reports: list[RepoGitReport] = []
         for target in self._expand_all_targets():
-            reports.append(self._collect_target(target, since=since, until=until))
+            reports.append(
+                self._collect_target(
+                    target,
+                    since=since,
+                    until=until,
+                    max_commits_override=max_commits_override,
+                )
+            )
         return GitCollectionResult(
             period_label=period_label,
             since=since,
@@ -542,11 +580,13 @@ class GitCollector:
     def _expand_local_targets(self, repo_cfg: RepoConfig) -> list[_ResolvedRepoTarget]:
         resolved = self.config.resolve_path(repo_cfg.path)
         parent_name = repo_cfg.display_name(resolved)
+        parent_project = repo_cfg.effective_project_name(resolved)
 
         if not resolved.exists() or not resolved.is_dir():
             return [
                 _ResolvedRepoTarget(
                     repo_name=parent_name,
+                    project_name=parent_project,
                     source_type="local",
                     repo_location=str(resolved),
                     cfg=repo_cfg,
@@ -562,6 +602,7 @@ class GitCollector:
                 return [
                     _ResolvedRepoTarget(
                         repo_name=parent_name,
+                        project_name=parent_project,
                         source_type="local",
                         repo_location=str(resolved),
                         cfg=repo_cfg,
@@ -571,6 +612,7 @@ class GitCollector:
             return [
                 _ResolvedRepoTarget(
                     repo_name=parent_name,
+                    project_name=parent_project,
                     repo_path=resolved,
                     source_type="local",
                     repo_location=str(resolved),
@@ -582,6 +624,7 @@ class GitCollector:
             return [
                 _ResolvedRepoTarget(
                     repo_name=parent_name,
+                    project_name=parent_project,
                     repo_path=resolved,
                     source_type="local",
                     repo_location=str(resolved),
@@ -599,6 +642,7 @@ class GitCollector:
             return [
                 _ResolvedRepoTarget(
                     repo_name=parent_name,
+                    project_name=parent_project,
                     source_type="local",
                     repo_location=str(resolved),
                     cfg=repo_cfg,
@@ -613,9 +657,15 @@ class GitCollector:
             else:
                 rel = sub_path.relative_to(resolved).as_posix()
                 sub_name = f"{parent_name}/{rel}"
+            sub_project = (
+                repo_cfg.project_name.strip()
+                if repo_cfg.project_name.strip()
+                else repo_cfg.effective_project_name(sub_path)
+            )
             results.append(
                 _ResolvedRepoTarget(
                     repo_name=sub_name,
+                    project_name=sub_project,
                     repo_path=sub_path,
                     source_type="local",
                     repo_location=str(sub_path),
@@ -626,6 +676,7 @@ class GitCollector:
 
     def _prepare_remote_target(self, repo_cfg: RepoConfig) -> _ResolvedRepoTarget:
         display_name = repo_cfg.display_name()
+        project_name = repo_cfg.effective_project_name()
         cache_root = self.config.git_cache_dir_path
         cache_root.mkdir(parents=True, exist_ok=True)
         cache_path = _remote_cache_path(cache_root, repo_cfg)
@@ -663,6 +714,7 @@ class GitCollector:
                     )
                     return _ResolvedRepoTarget(
                         repo_name=display_name,
+                        project_name=project_name,
                         source_type="remote",
                         repo_location=repo_cfg.url.strip(),
                         cfg=repo_cfg,
@@ -670,6 +722,7 @@ class GitCollector:
                     )
             return _ResolvedRepoTarget(
                 repo_name=display_name,
+                project_name=project_name,
                 repo_path=cache_path,
                 source_type="remote",
                 repo_location=repo_cfg.url.strip(),
@@ -692,6 +745,7 @@ class GitCollector:
 
         return _ResolvedRepoTarget(
             repo_name=display_name,
+            project_name=project_name,
             repo_path=cache_path,
             source_type="remote",
             repo_location=repo_cfg.url.strip(),
@@ -724,10 +778,18 @@ class GitCollector:
             return ["--all"]
         return []
 
-    def _collect_target(self, target: _ResolvedRepoTarget, since: str, until: str) -> RepoGitReport:
+    def _collect_target(
+        self,
+        target: _ResolvedRepoTarget,
+        since: str,
+        until: str,
+        *,
+        max_commits_override: int | None = None,
+    ) -> RepoGitReport:
         if target.repo_path is None:
             return RepoGitReport(
                 repo_name=target.repo_name,
+                project_name=target.project_name,
                 repo_path=target.repo_location,
                 source_type=target.source_type,
                 branch=target.cfg.branch,
@@ -742,6 +804,7 @@ class GitCollector:
         if not _has_any_commits(target.repo_path):
             return RepoGitReport(
                 repo_name=target.repo_name,
+                project_name=target.project_name,
                 repo_path=target.repo_location,
                 source_type=target.source_type,
                 branch=target.cfg.branch,
@@ -763,13 +826,14 @@ class GitCollector:
                 stat_mode = "numstat"
                 has_line_stats = True
 
+        max_commits = max_commits_override or self.config.git.max_commits_per_repo
         pretty_fmt = f"{_RECORD_SEP}%h{_FIELD_SEP}%ai{_FIELD_SEP}%an{_FIELD_SEP}%ae{_FIELD_SEP}%s{_FIELD_SEP}%b"
         args: list[str] = ["log", *self._build_ref_args(target.cfg)]
         args.extend(
             [
                 f"--since={since}",
                 f"--until={until}",
-                f"--max-count={self.config.git.max_commits_per_repo}",
+                f"--max-count={max_commits}",
                 "--regexp-ignore-case",
                 f"--format={pretty_fmt}",
             ]
@@ -788,6 +852,7 @@ class GitCollector:
             warnings.append(f"git log 执行失败: {(res.stderr or res.stdout).strip()[:200]}")
             return RepoGitReport(
                 repo_name=target.repo_name,
+                project_name=target.project_name,
                 repo_path=target.repo_location,
                 source_type=target.source_type,
                 branch=target.cfg.branch or ("--all" if target.cfg.scan_all_branches else "HEAD"),
@@ -799,6 +864,7 @@ class GitCollector:
             res.stdout,
             repo_name=target.repo_name,
             stat_mode=stat_mode,
+            project_name=target.project_name,
         )
 
         module_counter: Counter[str] = Counter()
@@ -813,6 +879,7 @@ class GitCollector:
 
         return RepoGitReport(
             repo_name=target.repo_name,
+            project_name=target.project_name,
             repo_path=target.repo_location,
             source_type=target.source_type,
             branch=target.cfg.branch or ("--all" if target.cfg.scan_all_branches else "HEAD"),
