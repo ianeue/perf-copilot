@@ -23,7 +23,7 @@ from collections import Counter
 from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from pydantic import BaseModel, Field
 
@@ -507,6 +507,9 @@ class GitCollector:
         *,
         period_label: str | None = None,
         max_commits_override: int | None = None,
+        ignore_authors: bool = False,
+        repo_filter: Callable[[RepoConfig], bool] | None = None,
+        skip_fetch: bool = False,
     ) -> GitCollectionResult:
         """采集指定起止日期范围 [start_date, end_date] 内的全部提交记录（供每日工作日志使用）。"""
         since = f"{start_date.isoformat()} 00:00:00"
@@ -517,6 +520,9 @@ class GitCollector:
             since=since,
             until=until,
             max_commits_override=max_commits_override,
+            ignore_authors=ignore_authors,
+            repo_filter=repo_filter,
+            skip_fetch=skip_fetch,
         )
 
     def collect_recent(self, days: int | None = None, end_date: date | None = None) -> GitCollectionResult:
@@ -550,15 +556,20 @@ class GitCollector:
         until: str,
         *,
         max_commits_override: int | None = None,
+        ignore_authors: bool = False,
+        repo_filter: Callable[[RepoConfig], bool] | None = None,
+        skip_fetch: bool = False,
     ) -> GitCollectionResult:
         reports: list[RepoGitReport] = []
-        for target in self._expand_all_targets():
+        for target in self._expand_all_targets(repo_filter=repo_filter):
             reports.append(
                 self._collect_target(
                     target,
                     since=since,
                     until=until,
                     max_commits_override=max_commits_override,
+                    ignore_authors=ignore_authors,
+                    skip_fetch=skip_fetch,
                 )
             )
         return GitCollectionResult(
@@ -568,9 +579,15 @@ class GitCollector:
             repos=reports,
         )
 
-    def _expand_all_targets(self) -> list[_ResolvedRepoTarget]:
+    def _expand_all_targets(
+        self,
+        *,
+        repo_filter: Callable[[RepoConfig], bool] | None = None,
+    ) -> list[_ResolvedRepoTarget]:
         targets: list[_ResolvedRepoTarget] = []
         for repo_cfg in self.config.git.repos:
+            if repo_filter is not None and not repo_filter(repo_cfg):
+                continue
             if repo_cfg.type == "remote":
                 targets.append(self._prepare_remote_target(repo_cfg))
             else:
@@ -785,6 +802,8 @@ class GitCollector:
         until: str,
         *,
         max_commits_override: int | None = None,
+        ignore_authors: bool = False,
+        skip_fetch: bool = False,
     ) -> RepoGitReport:
         if target.repo_path is None:
             return RepoGitReport(
@@ -797,9 +816,10 @@ class GitCollector:
             )
 
         warnings: list[str] = [target.warning] if target.warning else []
-        fetch_warn = self._maybe_fetch_local_repo(target)
-        if fetch_warn:
-            warnings.append(fetch_warn)
+        if not skip_fetch:
+            fetch_warn = self._maybe_fetch_local_repo(target)
+            if fetch_warn:
+                warnings.append(fetch_warn)
 
         if not _has_any_commits(target.repo_path):
             return RepoGitReport(
@@ -811,9 +831,12 @@ class GitCollector:
                 warning="仓库尚无任何提交记录（空仓库）",
             )
 
-        authors = [a.strip() for a in self.config.git.authors if a.strip()]
-        if not authors:
-            authors = _detect_local_authors(target.repo_path)
+        if ignore_authors:
+            authors: list[str] = []
+        else:
+            authors = [a.strip() for a in self.config.git.authors if a.strip()]
+            if not authors:
+                authors = _detect_local_authors(target.repo_path)
 
         # 判断统计方式：本地仓/完整裸仓用 --numstat，远程无 blob 裸仓用 --name-status 避免触发网络懒拉取
         stat_mode = "none"
@@ -847,6 +870,8 @@ class GitCollector:
         elif stat_mode == "name-status":
             args.append("--name-status")
 
+        authors_display = ["(全部成员)"] if ignore_authors else authors
+
         res = _run_git(args, repo_path=target.repo_path, timeout=60)
         if res.returncode != 0:
             warnings.append(f"git log 执行失败: {(res.stderr or res.stdout).strip()[:200]}")
@@ -856,7 +881,7 @@ class GitCollector:
                 repo_path=target.repo_location,
                 source_type=target.source_type,
                 branch=target.cfg.branch or ("--all" if target.cfg.scan_all_branches else "HEAD"),
-                authors_used=authors,
+                authors_used=authors_display,
                 warning="；".join(warnings),
             )
 
@@ -883,7 +908,7 @@ class GitCollector:
             repo_path=target.repo_location,
             source_type=target.source_type,
             branch=target.cfg.branch or ("--all" if target.cfg.scan_all_branches else "HEAD"),
-            authors_used=authors,
+            authors_used=authors_display,
             commits=commits,
             top_modules=module_counter.most_common(10),
             total_insertions=total_ins,

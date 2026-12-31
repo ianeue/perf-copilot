@@ -33,10 +33,12 @@ from src.ai_runner import (
 )
 from src.api_client import UnsafeEndpointError, assert_safe_draft_endpoint
 from src.config import (
+    WORKLOG_ROLE_LABELS,
     AiProvider,
     AppConfig,
     EndpointConfig,
     RepoConfig,
+    RepoRole,
     infer_project_name_from_repo,
     mask_secret,
     reload_secrets,
@@ -102,6 +104,7 @@ def print_config_overview(console: Console, config: AppConfig) -> None:
         f"[bold]Git HTTPS 登录[/bold]：账号={git_user or '未配置（默认用本机凭据管理器）'} | 密码={mask_secret(git_pass)}",
         f"[bold]Git 作者过滤[/bold]：{', '.join(config.git.authors) if config.git.authors else '未指定（自动读取仓库 git config）'}",
         f"[bold]考勤打卡接口[/bold]：{'[green]' + config.api.endpoints.attendance_records.path + '[/green]' if config.api.endpoints.attendance_records.path.strip() else '[dim]未抓包对接（日志将按工作日/提交时间推断，可在主菜单 [3] 小程序登录与抓包接入）[/dim]'}",
+        f"[bold]工作日志角色[/bold]：{WORKLOG_ROLE_LABELS.get(config.worklog.role, config.worklog.role)} | 禅道导出：{config.worklog.zentao_file or '未配置'}",
         f"[bold]已配置仓库数[/bold]：{len(config.git.repos)} 个",
     ]
     console.print(Panel("\n".join(lines), title="当前配置与登录状态（敏感信息已脱敏）", border_style="cyan"))
@@ -111,6 +114,7 @@ def print_config_overview(console: Console, config: AppConfig) -> None:
         table.add_column("#", justify="right", style="dim")
         table.add_column("名称", style="bold")
         table.add_column("所属项目", style="green")
+        table.add_column("岗位角色", style="magenta")
         table.add_column("类型", style="cyan")
         table.add_column("路径 / URL")
         table.add_column("选项", style="dim")
@@ -126,10 +130,17 @@ def print_config_overview(console: Console, config: AppConfig) -> None:
             else:
                 if not r.ssl_verify:
                     opts.append("跳过SSL校验")
+            eff_role = r.effective_role(config.worklog.role)
+            role_cell = (
+                f"{WORKLOG_ROLE_LABELS.get(eff_role, eff_role)}(继承)"
+                if r.role == "inherit"
+                else WORKLOG_ROLE_LABELS.get(r.role, r.role)
+            )
             table.add_row(
                 str(idx),
                 r.display_name(),
                 r.effective_project_name(),
+                role_cell,
                 "远程" if r.type == "remote" else "本地",
                 loc,
                 ", ".join(opts),
@@ -183,6 +194,16 @@ def configure_git_http_credentials(
 
     console.print("[dim]• 未变更 Git 登录凭证[/dim]")
     return False
+
+
+def _prompt_repo_role(console: Console, current: RepoRole = "inherit") -> RepoRole:
+    """选择单个仓库对应的工作日志岗位角色（适合同时负责某项目需求与其他系统开发的场景）。"""
+    console.print(
+        "[dim]该仓库角色（直接回车默认继承全局）：1=继承全局 | 2=研发(dev) | 3=测试(qa) | 4=产品/需求(pm)[/dim]"
+    )
+    default_num = {"inherit": "1", "dev": "2", "qa": "3", "pm": "4"}.get(current, "1")
+    pick = Prompt.ask("仓库岗位角色", choices=["1", "2", "3", "4"], default=default_num)
+    return {"1": "inherit", "2": "dev", "3": "qa", "4": "pm"}[pick]  # type: ignore[return-value]
 
 
 def _prompt_add_local_repo(console: Console, config: AppConfig) -> RepoConfig | None:
@@ -315,7 +336,15 @@ def configure_repos_interactive(
             for idx, r in enumerate(config.git.repos, start=1):
                 tag = "[远程]" if r.type == "remote" else "[本地]"
                 loc = r.url if r.type == "remote" else r.path
-                console.print(f"  {idx}. {tag} [bold]{r.display_name()}[/bold] -> {loc}")
+                role_tag = (
+                    f" [magenta]({WORKLOG_ROLE_LABELS.get(r.role, r.role)})[/magenta]"
+                    if r.role != "inherit"
+                    else ""
+                )
+                console.print(
+                    f"  {idx}. {tag} [bold]{r.display_name()}[/bold] "
+                    f"[green][{r.effective_project_name()}][/green]{role_tag} -> {loc}"
+                )
         else:
             console.print("  [dim]（暂未添加任何仓库）[/dim]")
 
@@ -324,9 +353,10 @@ def configure_repos_interactive(
         console.print("  [2] 添加远程 Git 仓库（HTTPS 账号密码 / SSH）")
         if config.git.repos:
             console.print("  [3] 删除已添加的仓库")
+            console.print("  [4] 修改已有仓库的项目名或岗位角色（适合兼顾开发与需求）")
         console.print("  [0] 完成仓库配置，进入下一步")
 
-        valid_choices = ["1", "2", "3", "0"] if config.git.repos else ["1", "2", "0"]
+        valid_choices = ["1", "2", "3", "4", "0"] if config.git.repos else ["1", "2", "0"]
         default_choice = "1" if not config.git.repos else "0"
         action = Prompt.ask("请选择", choices=valid_choices, default=default_choice)
 
@@ -352,6 +382,23 @@ def configure_repos_interactive(
                 if 1 <= idx <= len(config.git.repos):
                     removed = config.git.repos.pop(idx - 1)
                     console.print(f"[yellow]已移除仓库：{removed.display_name()}[/yellow]")
+        elif action == "4" and config.git.repos:
+            raw_idx = Prompt.ask(f"请输入要修改的仓库编号（1-{len(config.git.repos)}，q 取消）").strip()
+            if raw_idx.isdigit():
+                idx = int(raw_idx)
+                if 1 <= idx <= len(config.git.repos):
+                    target_repo = config.git.repos[idx - 1]
+                    new_proj = Prompt.ask(
+                        "所属工作日志项目名称",
+                        default=target_repo.effective_project_name(),
+                    ).strip()
+                    if new_proj:
+                        target_repo.project_name = new_proj
+                    target_repo.role = _prompt_repo_role(console, current=target_repo.role)
+                    console.print(
+                        f"[green]✓[/green] 已更新 {target_repo.display_name()}："
+                        f"项目={target_repo.effective_project_name()}，角色={WORKLOG_ROLE_LABELS.get(target_repo.role, target_repo.role)}"
+                    )
 
 
 def configure_authors_interactive(console: Console, config: AppConfig) -> None:

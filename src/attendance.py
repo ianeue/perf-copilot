@@ -710,11 +710,14 @@ def infer_attendance_from_git(
     end_date: date,
     commits_by_date: dict[str, list[CommitRecord]],
     cfg: WorklogConfig,
+    *,
+    extra_activity_dates: set[str] | None = None,
 ) -> list[DailyAttendance]:
-    """尚未对接打卡接口时的兜底推断：工作日默认标准工时，结合晚间/周末 Git 提交推断加班。"""
+    """尚未对接打卡接口时的兜底推断：工作日默认标准工时，结合晚间/周末 Git 或禅道活动推断加班。"""
     std_start = cfg.standard_start or "08:40"
     std_end = cfg.standard_end or "17:30"
     ot_threshold = parse_hhmm(cfg.normal_end_grace) or (18 * 60 + 15)
+    extra_dates = extra_activity_dates or set()
 
     records: list[DailyAttendance] = []
     cur = start_date
@@ -744,8 +747,8 @@ def infer_attendance_from_git(
                     note=note,
                 )
             )
-        elif day_commits:
-            # 周末仅当有 Git 提交时才自动计入加班日
+        elif day_commits or iso in extra_dates:
+            # 周末仅当有 Git 提交或禅道测试活动时才自动计入加班日
             ci = std_start
             co = std_end
             if commit_mins:
@@ -757,15 +760,20 @@ def infer_attendance_from_git(
                     co = format_hhmm(latest)
                 elif latest < 12 * 60 + 30:
                     co = "12:00"
+            note_txt = (
+                f"周末检测到 {len(day_commits)} 条提交"
+                if day_commits
+                else "周末检测到禅道测试记录"
+            )
             records.append(
                 DailyAttendance(
                     work_date=iso,
                     clock_in=ci,
                     clock_out=co,
-                    status="周末加班(按提交推断)",
+                    status="周末加班(按活动推断)",
                     is_working_day=True,
                     source="inferred",
-                    note=f"周末检测到 {len(day_commits)} 条提交",
+                    note=note_txt,
                 )
             )
         cur += timedelta(days=1)
@@ -781,6 +789,7 @@ def collect_attendance_for_range(
     end_date: date,
     commits_by_date: dict[str, list[CommitRecord]],
     attendance_file: Path | None = None,
+    extra_activity_dates: set[str] | None = None,
 ) -> tuple[list[DailyAttendance], str]:
     """按优先级加载考勤记录，返回 `(DailyAttendance 列表, 来源说明文案)`。"""
     # 1. 显式指定或配置了本地打卡文件
@@ -817,8 +826,14 @@ def collect_attendance_for_range(
         working_cnt = sum(1 for i in items if i.is_working_day)
         return items, f"Mock 仿真打卡数据（共 {working_cnt} 个出勤日）"
 
-    # 4. Real 模式但尚未抓包对接打卡接口：安全回退到工作日 + Git 提交推断
-    items = infer_attendance_from_git(start_date, end_date, commits_by_date, config.worklog)
+    # 4. Real 模式但尚未抓包对接打卡接口：安全回退到工作日 + Git/禅道活动推断
+    items = infer_attendance_from_git(
+        start_date,
+        end_date,
+        commits_by_date,
+        config.worklog,
+        extra_activity_dates=extra_activity_dates,
+    )
     working_cnt = sum(1 for i in items if i.is_working_day)
     return (
         items,

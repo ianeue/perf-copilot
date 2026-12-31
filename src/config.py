@@ -112,6 +112,17 @@ def get_month_date_range(month: str) -> tuple[str, str]:
     return f"{year:04d}-{mon:02d}-01 00:00:00", f"{year:04d}-{mon:02d}-{last_day:02d} 23:59:59"
 
 
+WorklogRole = Literal["dev", "qa", "pm"]
+RepoRole = Literal["inherit", "dev", "qa", "pm"]
+
+WORKLOG_ROLE_LABELS: dict[str, str] = {
+    "dev": "研发",
+    "qa": "测试",
+    "pm": "产品/需求",
+    "inherit": "继承全局",
+}
+
+
 class RepoConfig(BaseModel):
     """单个代码仓库配置（支持本地项目目录/多子仓库父目录 与 远程 Git 仓库）。"""
 
@@ -120,6 +131,7 @@ class RepoConfig(BaseModel):
     url: str = ""
     name: str = ""
     project_name: str = ""
+    role: RepoRole = "inherit"
     branch: str = ""
     scan_all_branches: bool = True
     include_merges: bool = False
@@ -173,6 +185,12 @@ class RepoConfig(BaseModel):
         disp = self.display_name(resolved_path)
         loc = str(resolved_path) if resolved_path is not None else (self.path or self.url)
         return infer_project_name_from_repo(disp, loc)
+
+    def effective_role(self, default_role: WorklogRole = "dev") -> WorklogRole:
+        """返回该仓库对应的工作日志岗位角色（inherit 时继承全局默认角色）。"""
+        if self.role == "inherit":
+            return default_role
+        return self.role
 
 
 class GitConfig(BaseModel):
@@ -339,6 +357,7 @@ class WorklogConfig(BaseModel):
 
     employee_name: str = ""
     default_project: str = ""
+    role: WorklogRole = "dev"
     standard_start: str = "08:40"
     standard_end: str = "17:30"
     early_grace_end: str = "08:45"
@@ -347,6 +366,8 @@ class WorklogConfig(BaseModel):
     split_strategy: Literal["by_day_project", "single_per_day"] = "by_day_project"
     style: Literal["concise", "balanced"] = "concise"
     attendance_file: str = ""
+    zentao_file: str = ""
+    zentao_user: str = ""
     max_days_per_ai_batch: int = Field(default=15, ge=5, le=40)
 
 

@@ -11,6 +11,8 @@ git:
     - type: local
       name: "perf-copilot"
       project_name: ""
+      # 可选：inherit（继承 worklog.role）| dev（研发）| qa（测试）| pm（产品/需求，适合同时负责某项目需求与其他系统开发）
+      role: "inherit"
       path: "."
       scan_all_branches: true
       auto_fetch: false
@@ -116,6 +118,8 @@ worklog:
   employee_name: ""
   # 无代码提交日的默认项目名（留空则取首个仓库的 project_name，如 MES / WMS / 成都诊断ERP）
   default_project: ""
+  # 默认岗位角色：dev（研发）| qa（测试）| pm（产品/需求）；若同时负责多角色，可在具体仓库下配置 role 覆盖
+  role: "dev"
   standard_start: "08:40"
   standard_end: "17:30"
   early_grace_end: "08:45"
@@ -127,4 +131,8 @@ worklog:
   style: "concise"
   # 可选：手动导入的打卡记录 JSON/CSV 文件路径
   attendance_file: ""
+  # 可选：禅道 Bug 导出文件路径或目录（支持 .csv / 无后缀 csv / .xlsx，适合测试岗位补写日报）
+  zentao_file: ""
+  # 可选：禅道人员姓名过滤（留空时自动复用 employee_name，单人导出表会自动识别）
+  zentao_user: ""
   max_days_per_ai_batch: 15

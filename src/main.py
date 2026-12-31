@@ -48,8 +48,10 @@ from src.api_client import (
 )
 from src.capture_importer import import_capture_interactive
 from src.config import (
+    WORKLOG_ROLE_LABELS,
     AiProvider,
     AppConfig,
+    WorklogRole,
     get_current_month,
     get_next_month,
     load_config,
@@ -282,15 +284,30 @@ def _print_worklog_summary(
     artifacts: dict[str, Path],
 ) -> None:
     total_hours = round(sum(e.hours for e in draft.entries), 2)
+    stats_bits = [f"Git依据 {draft.git_backed_count}"]
+    if draft.zentao_backed_count:
+        stats_bits.append(f"禅道依据 {draft.zentao_backed_count}")
+    stats_bits.append(f"上下文推测 {draft.inferred_count}")
+    stats_bits.append(f"加班 {draft.overtime_count}")
+
+    panel_lines = [
+        f"[bold]周期范围[/bold]：{draft.start_date} ～ {draft.end_date}  |  "
+        f"[bold]人员[/bold]：{draft.employee_name or '[yellow]未设置[/yellow]'}"
+        + (f"  |  [bold]角色[/bold]：[cyan]{draft.role_summary}[/cyan]" if draft.role_summary else ""),
+        f"[bold]考勤来源[/bold]：{draft.attendance_summary}",
+    ]
+    if draft.zentao_summary:
+        panel_lines.append(f"[bold]禅道来源[/bold]：{draft.zentao_summary}")
+    panel_lines.extend(
+        [
+            f"[bold]日志统计[/bold]：共 [green]{len(draft.entries)}[/green] 条（{' / '.join(stats_bits)}），"
+            f"合计 [green]{total_hours:g}h[/green]",
+            f"[bold]Excel文件[/bold]：{artifacts['xlsx']}",
+        ]
+    )
     console.print(
         Panel(
-            f"[bold]周期范围[/bold]：{draft.start_date} ～ {draft.end_date}  |  "
-            f"[bold]人员[/bold]：{draft.employee_name or '[yellow]未设置[/yellow]'}\n"
-            f"[bold]考勤来源[/bold]：{draft.attendance_summary}\n"
-            f"[bold]日志统计[/bold]：共 [green]{len(draft.entries)}[/green] 条"
-            f"（Git依据 {draft.git_backed_count} / 上下文推测 {draft.inferred_count} / 加班 {draft.overtime_count}），"
-            f"合计 [green]{total_hours:g}h[/green]\n"
-            f"[bold]Excel文件[/bold]：{artifacts['xlsx']}",
+            "\n".join(panel_lines),
             title=f"[bold green]{draft.period_label} 每日工作日志生成完成[/bold green]",
             border_style="green",
         )
@@ -303,12 +320,19 @@ def _print_worklog_summary(
     table.add_column("依据", no_wrap=True)
     table.add_column("拆解任务摘要")
 
+    badge_map = {
+        "git": "[green]Git[/green]",
+        "zentao": "[bright_cyan]禅道[/bright_cyan]",
+        "doc": "[bright_magenta]文档[/bright_magenta]",
+        "mixed": "[green]多源[/green]",
+        "inferred": "[yellow]推测[/yellow]",
+    }
     preview_limit = 25
     for e in draft.entries[:preview_limit]:
         time_span = f"{e.start_time.split(' ')[-1]}-{e.end_time.split(' ')[-1]}"
         if e.is_overtime:
             time_span += " [yellow](加班)[/yellow]"
-        src_badge = "[green]Git[/green]" if e.source_type != "inferred" else "[yellow]推测[/yellow]"
+        src_badge = badge_map.get(e.source_type, "[yellow]推测[/yellow]")
         compact_task = e.task.replace("\n", " / ")
         if len(compact_task) > 76:
             compact_task = compact_task[:73] + "..."
@@ -337,6 +361,9 @@ def run_worklog_flow(
     attendance_file: Path | None = None,
     employee_name: str = "",
     project_override: str = "",
+    role_override: WorklogRole | None = None,
+    zentao_file: Path | None = None,
+    zentao_user: str = "",
     ai_runner: BaseCliRunner | None = None,
     provider_override: AiProvider | None = None,
 ) -> WorklogDraft:
@@ -351,8 +378,8 @@ def run_worklog_flow(
         border_style="green",
         steps=[
             ("git", "扫描 Git 仓库提交记录"),
-            ("attendance", "拉取个人考勤打卡数据"),
-            ("goals", "拉取参考月度绩效目标"),
+            ("goals", "拉取参考月度绩效目标与自评"),
+            ("attendance", "拉取个人考勤打卡与禅道数据"),
             ("slots", "按天与项目排期规划日志槽位"),
             ("ai", "调用 AI CLI 生成每日拆解任务"),
             ("export", "导出 Excel 工作日志"),
@@ -368,6 +395,9 @@ def run_worklog_flow(
             attendance_file=attendance_file,
             employee_name_override=employee_name,
             project_override=project_override,
+            role_override=role_override,
+            zentao_file=zentao_file,
+            zentao_user_override=zentao_user,
             ai_runner=ai_runner,
             provider_override=provider_override,
             checklist=checklist,
@@ -740,6 +770,9 @@ def execute_mode(
     attendance_file: Path | None = None,
     employee_name: str = "",
     project_override: str = "",
+    role_override: WorklogRole | None = None,
+    zentao_file: Path | None = None,
+    zentao_user: str = "",
 ) -> int:
     """按指定模式执行任务并返回退出码。"""
     active_provider: AiProvider = provider_override or config.ai.provider
@@ -824,6 +857,9 @@ def execute_mode(
                     attendance_file=attendance_file,
                     employee_name=employee_name,
                     project_override=project_override,
+                    role_override=role_override,
+                    zentao_file=zentao_file,
+                    zentao_user=zentao_user,
                     provider_override=active_provider,
                 )
             else:
@@ -944,13 +980,26 @@ def _run_worklog_submenu(
     """二级菜单：[2] 工作日志。"""
     while True:
         style_label = "极简单行（12~38字）" if config.worklog.style == "concise" else "精炼短点（20~60字）"
+        role_label = WORKLOG_ROLE_LABELS.get(config.worklog.role, config.worklog.role)
+        repo_role_overrides = [
+            f"{r.effective_project_name()}={WORKLOG_ROLE_LABELS.get(r.role, r.role)}"
+            for r in config.git.repos
+            if r.role != "inherit"
+        ]
+        role_display = role_label + (f" [dim]({' / '.join(repo_role_overrides)})[/dim]" if repo_role_overrides else "")
+        zt_display = (
+            f"[green]{Path(config.worklog.zentao_file).name}[/green]"
+            if config.worklog.zentao_file.strip()
+            else "[dim]未配置（测试可选）[/dim]"
+        )
         att_ep_ready = bool(config.api.endpoints.attendance_records.path.strip())
         att_label = "[green]已对接小程序考勤[/green]" if att_ep_ready else "[yellow]未抓包（按工作日/提交推断）[/yellow]"
         console.print()
         console.print(
             Panel(
                 f"默认项目：[bold]{config.worklog.default_project or (config.git.repos[0].effective_project_name() if config.git.repos else 'MES')}[/bold]  |  "
-                f"日志风格：[bold cyan]{style_label}[/bold cyan]  |  考勤来源：{att_label}",
+                f"岗位角色：[bold magenta]{role_display}[/bold magenta]  |  日志风格：[bold cyan]{style_label}[/bold cyan]\n"
+                f"考勤来源：{att_label}  |  禅道导出：{zt_display}",
                 title="[bold bright_green]工作日志[/bold bright_green]",
                 border_style="green",
             )
@@ -958,9 +1007,11 @@ def _run_worklog_submenu(
         console.print(f"  [bold bright_green][1][/bold bright_green] 生成整月工作日志（默认 {month}，可输入其他月份）")
         console.print("  [bold cyan][2][/bold cyan] 按自定义起止日期补写日志（支持跨月，如 2026-10-01 ～ 2026-12-31）")
         console.print(f"  [dim][3] 切换日志写作风格（当前：{style_label}）[/dim]")
+        console.print(f"  [dim][4] 切换默认岗位角色（当前：{role_label}；仓库级覆盖请在系统设置 [4]->[2] 配置）[/dim]")
+        console.print("  [dim][5] 配置禅道 Bug 导出文件 / 文件夹（测试岗位补日志强推荐）[/dim]")
         console.print("  [dim][0] 返回主菜单[/dim]")
 
-        sub = Prompt.ask("请选择", choices=["1", "2", "3", "0"], default="1")
+        sub = Prompt.ask("请选择", choices=["1", "2", "3", "4", "5", "0"], default="1")
         if sub == "0":
             return
         if sub == "3":
@@ -968,6 +1019,43 @@ def _run_worklog_submenu(
             save_config(config)
             new_label = "极简单行（12~38字）" if config.worklog.style == "concise" else "精炼短点（20~60字）"
             console.print(f"[green]✓[/green] 日志写作风格已切换为：{new_label}")
+            continue
+        if sub == "4":
+            console.print("\n[bold cyan]选择默认岗位角色[/bold cyan]")
+            console.print("  [1] 研发（dev）      — 以本人代码提交为主")
+            console.print("  [2] 测试（qa）       — 禅道 Bug 导出 + 用例提交 + 同仓团队研发动态")
+            console.print("  [3] 产品/需求（pm）  — 文档/原型提交 + 同仓团队文档与研发时间线推导")
+            cur_r_num = {"dev": "1", "qa": "2", "pm": "3"}.get(config.worklog.role, "1")
+            r_pick = Prompt.ask("请选择", choices=["1", "2", "3"], default=cur_r_num)
+            config.worklog.role = {"1": "dev", "2": "qa", "3": "pm"}[r_pick]  # type: ignore[assignment]
+            save_config(config)
+            console.print(
+                f"[green]✓[/green] 默认岗位角色已切换为：{WORKLOG_ROLE_LABELS[config.worklog.role]}"
+                "（如需兼顾开发与需求，可在主菜单 [4] 系统设置 -> [2] 仓库管理 中按仓库单独设置角色）"
+            )
+            continue
+        if sub == "5":
+            console.print(
+                "\n[dim]提示：可直接把禅道导出的 CSV（含无后缀 csv）/ XLSX 文件或存放多月导出的文件夹拖入下方；输入 clear 清空。[/dim]"
+            )
+            raw_zt = Prompt.ask(
+                "禅道导出路径（回车保留当前）",
+                default=config.worklog.zentao_file,
+            ).strip().strip('"').strip("'")
+            if raw_zt.lower() == "clear":
+                config.worklog.zentao_file = ""
+                config.worklog.zentao_user = ""
+                save_config(config)
+                console.print("[green]✓[/green] 已清空禅道导出配置。")
+            elif raw_zt:
+                config.worklog.zentao_file = raw_zt
+                raw_zu = Prompt.ask(
+                    "禅道人员姓名过滤（直接回车则自动复用员工姓名或单人导出自动识别）",
+                    default=config.worklog.zentao_user,
+                ).strip()
+                config.worklog.zentao_user = raw_zu
+                save_config(config)
+                console.print(f"[green]✓[/green] 已保存禅道导出路径：{raw_zt}")
             continue
 
         m_start, m_end = _month_to_dates(month)
@@ -1008,6 +1096,15 @@ def _run_worklog_submenu(
             if raw_att:
                 att_file_path = Path(raw_att).expanduser().resolve()
 
+        zt_file_path: Path | None = None
+        if config.worklog.role == "qa" and not config.worklog.zentao_file.strip():
+            console.print(
+                "[dim]提示：当前为测试角色且尚未配置禅道导出文件，可直接拖入禅道导出的 CSV/XLSX 文件或文件夹（直接回车跳过）：[/dim]"
+            )
+            raw_zt_once = Prompt.ask("本次禅道导出路径（回车跳过）", default="").strip().strip('"').strip("'")
+            if raw_zt_once:
+                zt_file_path = Path(raw_zt_once).expanduser().resolve()
+
         execute_mode(
             config,
             console,
@@ -1020,6 +1117,7 @@ def _run_worklog_submenu(
             start_date=wl_start,
             end_date=wl_end,
             attendance_file=att_file_path,
+            zentao_file=zt_file_path,
         )
 
 
@@ -1236,6 +1334,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="worklog 模式可选：覆盖默认「项目」名称（如 MES / WMS / 成都诊断ERP）",
     )
     parser.add_argument(
+        "--role",
+        choices=["dev", "qa", "pm"],
+        default=None,
+        help="worklog 模式可选：临时指定岗位角色（dev 研发 | qa 测试 | pm 产品/需求，覆盖 config.yaml）",
+    )
+    parser.add_argument(
+        "--zentao-file",
+        default=None,
+        help="worklog 模式可选：指定禅道 Bug 导出文件（支持 .csv / 无后缀 csv / .xlsx）或存放多份导出的文件夹",
+    )
+    parser.add_argument(
+        "--zentao-user",
+        default="",
+        help="worklog 模式可选：指定禅道人员姓名过滤（默认自动复用员工姓名或单人导出自动识别）",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="仅在本地生成 JSON 与 preview.md 预览，不调用任何保存草稿写接口",
@@ -1354,6 +1468,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     attendance_file = Path(args.attendance_file).expanduser().resolve() if args.attendance_file else None
+    zentao_file = Path(args.zentao_file).expanduser().resolve() if args.zentao_file else None
 
     return execute_mode(
         config,
@@ -1369,6 +1484,9 @@ def main(argv: list[str] | None = None) -> int:
         attendance_file=attendance_file,
         employee_name=args.employee_name,
         project_override=args.project,
+        role_override=args.role,
+        zentao_file=zentao_file,
+        zentao_user=args.zentao_user,
     )
 
 
